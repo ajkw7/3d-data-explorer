@@ -1,12 +1,12 @@
 //! GPU vertex/instance types: the cube mesh items render as (position +
-//! per-instance language color), and the line-list geometry for the
+//! per-instance tag color), and the line-list geometry for the
 //! compass rose and selection-highlight wireframes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::model::{Item, ItemId, RegionFilter, language_color};
+use crate::model::{Item, ItemId, RegionFilter, bounding_box_of, tag_color};
 
 /// A single cube-mesh vertex, shared by every item instance.
 #[repr(C)]
@@ -65,14 +65,23 @@ pub const CUBE_INDICES: [u16; 36] = [
     1, 4, 1, 0,
 ];
 
-/// Per-item instance data: world position and language color.
+/// Per-item instance data: world position, rendered color, and size
+/// multiplier.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Instance {
     /// The item's world-space position.
     pub position: [f32; 3],
-    /// The item's language color, `[r, g, b]` in `[0, 1]`.
+    /// The item's rendered color, `[r, g, b]` in `[0, 1]` — by tag,
+    /// or by the active "color by" property (see
+    /// `build_visible_instances`'s `color_by`).
     pub color: [f32; 3],
+    /// Multiplies this item's cube on top of the "Cube size" slider
+    /// (`State::cube_scale`, already baked into the shared vertex
+    /// buffer) — `1.0` (uniform, the original behavior) unless the
+    /// active "Scale boxes by" property (see `build_visible_instances`'s
+    /// `size_by`) gives this item its own value.
+    pub scale: f32,
 }
 
 impl Instance {
@@ -91,12 +100,17 @@ impl Instance {
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x3,
                 },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32,
+                },
             ],
         }
     }
 }
 
-/// Whether `item`'s name, language, or any property key/value contains
+/// Whether `item`'s name, tag, or any property key/value contains
 /// `query` (case-insensitive). An empty `query` matches everything, so
 /// callers can pass the search box's live draft straight through without
 /// special-casing "nothing typed yet".
@@ -107,29 +121,29 @@ pub fn item_matches_search(item: &Item, query: &str) -> bool {
 
     let query = query.to_lowercase();
     item.name().to_lowercase().contains(&query)
-        || item.language().to_lowercase().contains(&query)
+        || item.tag().to_lowercase().contains(&query)
         || item.properties().iter().any(|(key, value)| {
             key.to_lowercase().contains(&query) || value.to_lowercase().contains(&query)
         })
 }
 
-/// Whether `item` passes the region filter, the per-language visibility
+/// Whether `item` passes the region filter, the per-tag visibility
 /// toggle, the generic per-property-value visibility toggles (the
-/// "Properties" panel — same idea as `hidden_languages`, but keyed by
+/// "Properties" panel — same idea as `hidden_tags`, but keyed by
 /// property key, for values of arbitrary properties like `role` or
-/// `team` rather than just the built-in `language` field), and the
+/// `team` rather than just the built-in `tag` field), and the
 /// search query — the single predicate shared by instance building,
 /// mouse picking, and item labels, so "what's drawn", "what's
 /// clickable", and "what's labeled" can never disagree.
 pub fn item_is_visible(
     item: &Item,
     filter: RegionFilter,
-    hidden_languages: &HashSet<String>,
+    hidden_tags: &HashSet<String>,
     hidden_property_values: &HashMap<String, HashSet<String>>,
     search_query: &str,
 ) -> bool {
     filter.allows(item.position())
-        && !hidden_languages.contains(item.language())
+        && !hidden_tags.contains(item.tag())
         && !item.properties().iter().any(|(key, value)| {
             hidden_property_values
                 .get(key)
@@ -138,47 +152,153 @@ pub fn item_is_visible(
         && item_matches_search(item, search_query)
 }
 
-/// The color a language renders with: `overrides`' entry for it if one
-/// was set (via the "Languages" panel's color picker — see
-/// `State::render`'s handling of a color-override request), otherwise
-/// the same deterministic hash-based [`language_color`] every other
-/// unstyled language gets. The single source of truth for "what color is
-/// this language" — used for both the rendered cubes and the legend/
-/// inspector, so they can never show a language two different colors.
-pub fn effective_language_color(language: &str, overrides: &HashMap<String, [f32; 3]>) -> [f32; 3] {
-    overrides
-        .get(language)
-        .copied()
-        .unwrap_or_else(|| language_color(language))
+/// [`item_is_visible`] applied over a whole item list — the shared
+/// filtering step behind [`build_visible_instances`],
+/// [`build_connection_lines`], and [`build_group_boxes`], which each
+/// otherwise inlined the identical `.filter(...)` closure.
+fn filter_visible<'a>(
+    items: &'a [Item],
+    filter: RegionFilter,
+    hidden_tags: &'a HashSet<String>,
+    hidden_property_values: &'a HashMap<String, HashSet<String>>,
+    search_query: &'a str,
+) -> impl Iterator<Item = &'a Item> {
+    items.iter().filter(move |item| {
+        item_is_visible(
+            item,
+            filter,
+            hidden_tags,
+            hidden_property_values,
+            search_query,
+        )
+    })
 }
 
+/// The color a tag renders with: `overrides`' entry for it if one
+/// was set (via the "Tags" panel's color picker — see
+/// `State::render`'s handling of a color-override request), otherwise
+/// the same deterministic hash-based [`tag_color`] every other
+/// unstyled tag gets. The single source of truth for "what color is
+/// this tag" — used for both the rendered cubes and the legend/
+/// inspector, so they can never show a tag two different colors.
+pub fn effective_tag_color(tag: &str, overrides: &HashMap<String, [f32; 3]>) -> [f32; 3] {
+    overrides
+        .get(tag)
+        .copied()
+        .unwrap_or_else(|| tag_color(tag))
+}
+
+/// [`gradient_color`]'s default low end — cool blue, distinct enough
+/// from this app's other reserved colors (compass axes, connections,
+/// selection wireframes) not to be confused with any of them. What every
+/// numeric property's gradient uses until a user picks their own "Low
+/// color" in the "Properties" panel (see `State::gradient_styles`).
+pub(super) const DEFAULT_GRADIENT_LOW: [f32; 3] = [0.25, 0.45, 0.95];
+
+/// [`gradient_color`]'s default high end — warm red, the counterpart to
+/// [`DEFAULT_GRADIENT_LOW`].
+pub(super) const DEFAULT_GRADIENT_HIGH: [f32; 3] = [0.95, 0.35, 0.25];
+
+/// Maps a numeric-property bucket's (or, for the 3D view's own
+/// "color by" mode — see `build_visible_instances`'s `color_by` — a
+/// single item's) position within its property's observed range (0.0 =
+/// lowest, 1.0 = highest, typically already passed through
+/// [`apply_contrast`]) to a color between `low` and `high`. Used instead
+/// of a per-value color picker for a numeric property: there's no single
+/// "this value's color" the way a tag or a category has one, but a
+/// low-to-high gradient actually reads as a range at a glance.
+pub(super) fn gradient_color(t: f32, low: [f32; 3], high: [f32; 3]) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        low[0] + (high[0] - low[0]) * t,
+        low[1] + (high[1] - low[1]) * t,
+        low[2] + (high[2] - low[2]) * t,
+    ]
+}
+
+/// Remaps a gradient position `t` (0.0-1.0, before this call) around its
+/// midpoint (0.5) by `contrast`, for the "Properties" panel's "Contrast"
+/// slider (`State::gradient_styles`) — `1.0` (the default) passes `t`
+/// through unchanged; below `1.0` pulls every position toward the middle,
+/// so even fairly different values end up close to the same color; above
+/// `1.0` pushes positions toward the extremes faster, so even a modest
+/// difference in value reads as a strong difference in color. Clamped
+/// back into `[0.0, 1.0]` afterward, since stretching can push an
+/// already-near-extreme position past either end.
+pub(super) fn apply_contrast(t: f32, contrast: f32) -> f32 {
+    (0.5 + (t - 0.5) * contrast).clamp(0.0, 1.0)
+}
+
+/// [`build_visible_instances`]'s per-instance size multiplier range when
+/// `size_by` is set — the lowest observed value renders at
+/// `MIN_SIZE_SCALE`, the highest at `MAX_SIZE_SCALE`, values in between
+/// interpolated linearly. Multiplies on top of `State::cube_scale` (the
+/// "Cube size" slider) rather than in place of it — resizing every cube
+/// uniformly and making one numeric property's *relative* differences
+/// visible are two different knobs, not the same one.
+pub(super) const MIN_SIZE_SCALE: f32 = 0.4;
+pub(super) const MAX_SIZE_SCALE: f32 = 2.2;
+
 /// Builds one GPU instance per item that passes `filter`, isn't hidden
-/// by language or by a property-value filter, and matches
+/// by tag or by a property-value filter, and matches
 /// `search_query`.
+///
+/// `color_by` is the "Properties" panel's "Color boxes by" selector (see
+/// `State::color_by_property`): `None` colors every instance by tag
+/// (`effective_tag_color`), same as before that selector existed;
+/// `Some((key, colors))` looks `key`'s value up on each item in `colors`
+/// (a value -> color map `State::render` precomputes once per frame —
+/// a low-to-high gradient for a numeric property, or that property's own
+/// per-value colors for a categorical one) instead, falling back to the
+/// tag color for an item missing a color there (e.g. it doesn't set
+/// `key` at all, or `key`'s value isn't a number for a numeric property)
+/// so every item still renders some color rather than none.
+///
+/// `size_by` is the "Properties" panel's "Scale boxes by" selector (see
+/// `State::size_by_property`) — the same shape as `color_by` but
+/// restricted to numeric properties (there's no meaningful "small vs.
+/// large" ordering for a category), so `State::render`'s scale map is
+/// built only from a numeric property's own low-to-high spread. `None`,
+/// or a value missing from the map (same fallback reasons as
+/// `color_by`), renders at the unscaled `1.0`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_visible_instances(
     items: &[Item],
     filter: RegionFilter,
-    hidden_languages: &HashSet<String>,
+    hidden_tags: &HashSet<String>,
     hidden_property_values: &HashMap<String, HashSet<String>>,
     search_query: &str,
     custom_colors: &HashMap<String, [f32; 3]>,
+    color_by: Option<(&str, &HashMap<String, [f32; 3]>)>,
+    size_by: Option<(&str, &HashMap<String, f32>)>,
 ) -> Vec<Instance> {
-    items
-        .iter()
-        .filter(|item| {
-            item_is_visible(
-                item,
-                filter,
-                hidden_languages,
-                hidden_property_values,
-                search_query,
-            )
-        })
-        .map(|item| Instance {
-            position: item.position().as_array(),
-            color: effective_language_color(item.language(), custom_colors),
-        })
-        .collect()
+    filter_visible(
+        items,
+        filter,
+        hidden_tags,
+        hidden_property_values,
+        search_query,
+    )
+    .map(|item| Instance {
+        position: item.position().as_array(),
+        color: color_by
+            .and_then(|(key, colors)| {
+                item.properties()
+                    .get(key)
+                    .and_then(|value| colors.get(value))
+            })
+            .copied()
+            .unwrap_or_else(|| effective_tag_color(item.tag(), custom_colors)),
+        scale: size_by
+            .and_then(|(key, scales)| {
+                item.properties()
+                    .get(key)
+                    .and_then(|value| scales.get(value))
+            })
+            .copied()
+            .unwrap_or(1.0),
+    })
+    .collect()
 }
 
 /// Flat color every "Item connections" line renders with — warm amber,
@@ -190,7 +310,7 @@ const CONNECTION_COLOR: [f32; 3] = [0.85, 0.65, 0.25];
 /// One 2-vertex line segment per `item.links()` entry, from that item's
 /// position to its target's — the "Item connections" feature (see
 /// `Item::links`'s doc comment). Only drawn between two items that both
-/// currently pass `filter`/`hidden_languages`/`search_query` (the same
+/// currently pass `filter`/`hidden_tags`/`search_query` (the same
 /// predicate — see [`item_is_visible`] — that decides what's drawn,
 /// pickable, and labeled elsewhere), so a connection to something
 /// filtered out doesn't draw a line running off into nothing; a link
@@ -199,23 +319,19 @@ const CONNECTION_COLOR: [f32; 3] = [0.85, 0.65, 0.25];
 pub fn build_connection_lines(
     items: &[Item],
     filter: RegionFilter,
-    hidden_languages: &HashSet<String>,
+    hidden_tags: &HashSet<String>,
     hidden_property_values: &HashMap<String, HashSet<String>>,
     search_query: &str,
 ) -> Vec<LineVertex> {
-    let visible_by_id: HashMap<&ItemId, &Item> = items
-        .iter()
-        .filter(|item| {
-            item_is_visible(
-                item,
-                filter,
-                hidden_languages,
-                hidden_property_values,
-                search_query,
-            )
-        })
-        .map(|item| (item.id(), item))
-        .collect();
+    let visible_by_id: HashMap<&ItemId, &Item> = filter_visible(
+        items,
+        filter,
+        hidden_tags,
+        hidden_property_values,
+        search_query,
+    )
+    .map(|item| (item.id(), item))
+    .collect();
 
     let mut lines = Vec::new();
     for item in visible_by_id.values() {
@@ -232,6 +348,110 @@ pub fn build_connection_lines(
                 color: CONNECTION_COLOR,
             });
         }
+    }
+
+    lines
+}
+
+/// How far, in world units, a group's bounding box is padded outward
+/// past the exact min/max of its members' positions — enough that the
+/// box reads as clearly enclosing the item cubes rather than clipping
+/// exactly through their surfaces (or, for a group whose members happen
+/// to share one coordinate exactly, collapsing to a zero-thickness
+/// plane on that axis).
+const GROUP_BOX_PADDING: f32 = 0.6;
+
+/// [`build_group_boxes`]'s `group_by` parameter: the property key, its
+/// group -> color map, and (for a numeric property only) its exact
+/// value -> bucket-label map — a named alias since the bare nested
+/// tuple otherwise trips `clippy::type_complexity`.
+pub type GroupBy<'a> = Option<(
+    &'a str,
+    &'a HashMap<String, [f32; 3]>,
+    Option<&'a HashMap<String, String>>,
+)>;
+
+/// One wireframe box per distinct *group* of `group_by`'s property key,
+/// enclosing every *currently-visible* item sharing that group — the
+/// "Properties" panel's "Group boxes by" selector (see `State::
+/// group_by_property`), for seeing clusters at a glance instead of
+/// having to color-by or search for one value at a time. A group held by
+/// only one visible item (or by none) draws no box at all — enclosing a
+/// single point isn't a meaningful group — and an item missing the key
+/// entirely (or holding the per-frame backfill's empty-string
+/// placeholder — see `State::render`) isn't grouped under anything.
+/// Colored the same way `color_by`'s categorical branch already colors a
+/// property's values (a custom override from `colors`, falling back to
+/// the same deterministic hash-based default every unstyled value gets),
+/// so a group's box and its members' own "color boxes by" color (when
+/// set to the same property) never disagree.
+///
+/// For a categorical property, "group" and "exact value" are the same
+/// thing. For a numeric one (`bucket_of_value` is `Some`), grouping by
+/// the raw exact value would almost always produce one item per group —
+/// numeric properties like `loc` are typically near-unique per item, so
+/// nothing would ever share a group and no box would ever be drawn —
+/// so items are grouped by which of that property's numeric buckets
+/// (see `state::numeric_buckets_for`) their value falls into instead,
+/// same as the "Properties" panel's own numeric rows already bucket
+/// instead of listing one row per exact value. `colors` is keyed by
+/// group (a bucket's range label in the numeric case, same as `state::
+/// render`'s `group_by_colors`), not by raw value.
+pub fn build_group_boxes(
+    items: &[Item],
+    filter: RegionFilter,
+    hidden_tags: &HashSet<String>,
+    hidden_property_values: &HashMap<String, HashSet<String>>,
+    search_query: &str,
+    group_by: GroupBy<'_>,
+) -> Vec<LineVertex> {
+    let Some((key, colors, bucket_of_value)) = group_by else {
+        return Vec::new();
+    };
+
+    let mut groups: BTreeMap<&str, Vec<crate::model::Position>> = BTreeMap::new();
+    for item in filter_visible(
+        items,
+        filter,
+        hidden_tags,
+        hidden_property_values,
+        search_query,
+    ) {
+        let Some(value) = item.properties().get(key) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let group = bucket_of_value
+            .and_then(|buckets| buckets.get(value))
+            .map_or(value.as_str(), |bucket| bucket.as_str());
+        groups.entry(group).or_default().push(item.position());
+    }
+
+    let mut lines = Vec::new();
+    for (group, positions) in groups {
+        if positions.len() < 2 {
+            continue;
+        }
+        let Some(bbox) = bounding_box_of(positions) else {
+            continue;
+        };
+        let color = colors
+            .get(group)
+            .copied()
+            .unwrap_or_else(|| tag_color(group));
+        let min = [
+            bbox.min.x - GROUP_BOX_PADDING,
+            bbox.min.y - GROUP_BOX_PADDING,
+            bbox.min.z - GROUP_BOX_PADDING,
+        ];
+        let max = [
+            bbox.max.x + GROUP_BOX_PADDING,
+            bbox.max.y + GROUP_BOX_PADDING,
+            bbox.max.z + GROUP_BOX_PADDING,
+        ];
+        lines.extend(bounding_box_wireframe(min, max, color));
     }
 
     lines
@@ -525,26 +745,37 @@ pub fn compass_label_points(reach: f32) -> [(CompassDirection, [f32; 3]); 6] {
     ]
 }
 
-/// A wireframe cube (12 edges, 24 vertices) centered on `center`, for
-/// highlighting a selected/compared item.
-pub fn cube_wireframe(center: [f32; 3], half_extent: f32, color: [f32; 3]) -> Vec<LineVertex> {
-    let corners: [[f32; 3]; 8] = CUBE_VERTICES.map(|v| {
-        [
-            center[0] + v.position[0] * 2.0 * half_extent,
-            center[1] + v.position[1] * 2.0 * half_extent,
-            center[2] + v.position[2] * 2.0 * half_extent,
-        ]
-    });
+/// A wireframe axis-aligned box (12 edges, 24 vertices) spanning `min` to
+/// `max` — the shared shape behind [`cube_wireframe`] (a fixed-size box
+/// centered on one item) and `build_group_boxes` (a box that grows to
+/// fit however many items share a group), so both draw literally the
+/// same kind of outline rather than two independently-maintained edge
+/// lists that could quietly drift apart.
+pub(super) fn bounding_box_wireframe(
+    min: [f32; 3],
+    max: [f32; 3],
+    color: [f32; 3],
+) -> Vec<LineVertex> {
+    let corners: [[f32; 3]; 8] = [
+        [min[0], min[1], min[2]],
+        [max[0], min[1], min[2]],
+        [max[0], max[1], min[2]],
+        [min[0], max[1], min[2]],
+        [min[0], min[1], max[2]],
+        [max[0], min[1], max[2]],
+        [max[0], max[1], max[2]],
+        [min[0], max[1], max[2]],
+    ];
 
     const EDGES: [(usize, usize); 12] = [
         (0, 1),
         (1, 2),
         (2, 3),
-        (3, 0), // front face
+        (3, 0), // near face
         (4, 5),
         (5, 6),
         (6, 7),
-        (7, 4), // back face
+        (7, 4), // far face
         (0, 4),
         (1, 5),
         (2, 6),
@@ -566,6 +797,22 @@ pub fn cube_wireframe(center: [f32; 3], half_extent: f32, color: [f32; 3]) -> Ve
             ]
         })
         .collect()
+}
+
+/// A wireframe cube (12 edges, 24 vertices) centered on `center`, for
+/// highlighting a selected/compared item.
+pub fn cube_wireframe(center: [f32; 3], half_extent: f32, color: [f32; 3]) -> Vec<LineVertex> {
+    let min = [
+        center[0] - half_extent,
+        center[1] - half_extent,
+        center[2] - half_extent,
+    ];
+    let max = [
+        center[0] + half_extent,
+        center[1] + half_extent,
+        center[2] + half_extent,
+    ];
+    bounding_box_wireframe(min, max, color)
 }
 
 #[cfg(test)]
@@ -591,13 +838,15 @@ mod tests {
             &HashMap::new(),
             "",
             &HashMap::new(),
+            None,
+            None,
         );
 
         assert_eq!(instances.len(), 1);
     }
 
     #[test]
-    fn visible_instances_exclude_hidden_languages() {
+    fn visible_instances_exclude_hidden_tags() {
         let items = vec![
             Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0)),
             Item::new("b", "B", "Go", Position::new(1.0, 1.0, 1.0)),
@@ -612,10 +861,12 @@ mod tests {
             &HashMap::new(),
             "",
             &HashMap::new(),
+            None,
+            None,
         );
 
         assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].color, language_color("Rust"));
+        assert_eq!(instances[0].color, tag_color("Rust"));
     }
 
     #[test]
@@ -640,10 +891,12 @@ mod tests {
             &hidden_property_values,
             "",
             &HashMap::new(),
+            None,
+            None,
         );
 
         assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].color, language_color("Rust"));
+        assert_eq!(instances[0].color, tag_color("Rust"));
     }
 
     #[test]
@@ -660,6 +913,8 @@ mod tests {
             &HashMap::new(),
             "scan",
             &HashMap::new(),
+            None,
+            None,
         );
 
         assert_eq!(instances.len(), 1);
@@ -678,27 +933,174 @@ mod tests {
             &HashMap::new(),
             "",
             &overrides,
+            None,
+            None,
         );
 
         assert_eq!(instances[0].color, [1.0, 0.0, 0.0]);
     }
 
     #[test]
-    fn effective_language_color_falls_back_to_the_deterministic_default() {
+    fn visible_instances_use_color_by_lookup_when_set_and_present() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0)).with_property("loc", "100"),
+            Item::new("b", "B", "Go", Position::new(1.0, 1.0, 1.0)).with_property("loc", "900"),
+        ];
+        let mut colors = HashMap::new();
+        colors.insert("100".to_owned(), [0.0, 0.0, 1.0]);
+        colors.insert("900".to_owned(), [1.0, 0.0, 0.0]);
+
+        let instances = build_visible_instances(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+            Some(("loc", &colors)),
+            None,
+        );
+
+        assert_eq!(instances[0].color, [0.0, 0.0, 1.0]);
+        assert_eq!(instances[1].color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn visible_instances_fall_back_to_tag_color_when_color_by_value_is_missing() {
+        let items = vec![Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0))];
+        let colors = HashMap::new();
+
+        let instances = build_visible_instances(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+            Some(("loc", &colors)),
+            None,
+        );
+
+        assert_eq!(instances[0].color, tag_color("Rust"));
+    }
+
+    #[test]
+    fn visible_instances_default_to_unscaled_when_size_by_is_none() {
+        let items = vec![Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0))];
+
+        let instances = build_visible_instances(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+            None,
+            None,
+        );
+
+        assert_eq!(instances[0].scale, 1.0);
+    }
+
+    #[test]
+    fn visible_instances_use_size_by_lookup_when_set_and_present() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0)).with_property("loc", "100"),
+            Item::new("b", "B", "Go", Position::new(1.0, 1.0, 1.0)).with_property("loc", "900"),
+        ];
+        let mut scales = HashMap::new();
+        scales.insert("100".to_owned(), MIN_SIZE_SCALE);
+        scales.insert("900".to_owned(), MAX_SIZE_SCALE);
+
+        let instances = build_visible_instances(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+            None,
+            Some(("loc", &scales)),
+        );
+
+        assert_eq!(instances[0].scale, MIN_SIZE_SCALE);
+        assert_eq!(instances[1].scale, MAX_SIZE_SCALE);
+    }
+
+    #[test]
+    fn visible_instances_fall_back_to_unscaled_when_size_by_value_is_missing() {
+        let items = vec![Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0))];
+        let scales = HashMap::new();
+
+        let instances = build_visible_instances(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+            None,
+            Some(("loc", &scales)),
+        );
+
+        assert_eq!(instances[0].scale, 1.0);
+    }
+
+    #[test]
+    fn gradient_color_interpolates_linearly_between_its_endpoints() {
+        let low = [0.0, 0.0, 0.0];
+        let high = [1.0, 1.0, 1.0];
+        assert_eq!(gradient_color(0.0, low, high), low);
+        assert_eq!(gradient_color(1.0, low, high), high);
+        assert_eq!(gradient_color(0.5, low, high), [0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn gradient_color_clamps_an_out_of_range_position() {
+        let low = [0.0, 0.0, 0.0];
+        let high = [1.0, 1.0, 1.0];
+        assert_eq!(gradient_color(-1.0, low, high), low);
+        assert_eq!(gradient_color(2.0, low, high), high);
+    }
+
+    #[test]
+    fn apply_contrast_of_one_passes_the_position_through_unchanged() {
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert_eq!(apply_contrast(t, 1.0), t);
+        }
+    }
+
+    #[test]
+    fn apply_contrast_of_zero_collapses_every_position_to_the_midpoint() {
+        for t in [0.0, 0.3, 0.7, 1.0] {
+            assert_eq!(apply_contrast(t, 0.0), 0.5);
+        }
+    }
+
+    #[test]
+    fn apply_contrast_above_one_pushes_positions_toward_the_extremes() {
+        // A modest deviation from the midpoint should end up further
+        // from it once stretched by a contrast above 1.0 — approaching
+        // (and clamping at) the extreme faster than an unstretched
+        // position would.
+        assert!((apply_contrast(0.6, 3.0) - 0.8).abs() < 1e-6);
+        assert_eq!(apply_contrast(0.9, 3.0), 1.0);
+        assert_eq!(apply_contrast(0.1, 3.0), 0.0);
+    }
+
+    #[test]
+    fn effective_tag_color_falls_back_to_the_deterministic_default() {
         assert_eq!(
-            effective_language_color("Rust", &HashMap::new()),
-            language_color("Rust")
+            effective_tag_color("Rust", &HashMap::new()),
+            tag_color("Rust")
         );
     }
 
     #[test]
-    fn effective_language_color_prefers_an_override() {
+    fn effective_tag_color_prefers_an_override() {
         let mut overrides = HashMap::new();
         overrides.insert("Rust".to_owned(), [0.1, 0.2, 0.3]);
-        assert_eq!(
-            effective_language_color("Rust", &overrides),
-            [0.1, 0.2, 0.3]
-        );
+        assert_eq!(effective_tag_color("Rust", &overrides), [0.1, 0.2, 0.3]);
     }
 
     #[test]
@@ -759,7 +1161,139 @@ mod tests {
     }
 
     #[test]
-    fn item_matches_search_is_case_insensitive_and_checks_name_language_and_properties() {
+    fn build_group_boxes_is_empty_when_group_by_is_none() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(0.0, 0.0, 0.0))
+                .with_property("team", "platform"),
+        ];
+
+        let lines = build_group_boxes(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            None,
+        );
+
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn build_group_boxes_skips_a_value_held_by_only_one_item() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(0.0, 0.0, 0.0))
+                .with_property("team", "platform"),
+        ];
+        let colors = HashMap::new();
+
+        let lines = build_group_boxes(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            Some(("team", &colors, None)),
+        );
+
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn build_group_boxes_encloses_every_item_sharing_a_value() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(-1.0, 0.0, 0.0))
+                .with_property("team", "platform"),
+            Item::new("b", "B", "Go", Position::new(1.0, 2.0, 0.0))
+                .with_property("team", "platform"),
+            Item::new("c", "C", "Python", Position::new(9.0, 9.0, 9.0))
+                .with_property("team", "data"),
+        ];
+        let colors = HashMap::new();
+
+        let lines = build_group_boxes(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            Some(("team", &colors, None)),
+        );
+
+        // Exactly one box (12 edges, 24 vertices) for "platform" — "data"
+        // has only one member and draws nothing.
+        assert_eq!(lines.len(), 24);
+        let xs: Vec<f32> = lines.iter().map(|v| v.position[0]).collect();
+        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x - (-1.0 - GROUP_BOX_PADDING)).abs() < 1e-4);
+        assert!((max_x - (1.0 + GROUP_BOX_PADDING)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn build_group_boxes_groups_a_numeric_property_by_bucket_not_exact_value() {
+        // "loc" values are all distinct — without bucket grouping every
+        // group would have exactly one member and nothing would ever
+        // draw a box (the exact bug this test guards against).
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(-1.0, 0.0, 0.0)).with_property("loc", "900"),
+            Item::new("b", "B", "Go", Position::new(1.0, 2.0, 0.0)).with_property("loc", "1800"),
+        ];
+        let colors: HashMap<String, [f32; 3]> = [("0 – 2000".to_owned(), [1.0, 0.0, 0.0])]
+            .into_iter()
+            .collect();
+        let bucket_of_value: HashMap<String, String> = [
+            ("900".to_owned(), "0 – 2000".to_owned()),
+            ("1800".to_owned(), "0 – 2000".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        let lines = build_group_boxes(
+            &items,
+            RegionFilter::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            Some(("loc", &colors, Some(&bucket_of_value))),
+        );
+
+        // One box (12 edges, 24 vertices) enclosing both items, since
+        // both fall in the same "0 – 2000" bucket.
+        assert_eq!(lines.len(), 24);
+        assert!(lines.iter().all(|v| v.color == [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn build_group_boxes_ignores_items_hidden_by_the_region_filter() {
+        let items = vec![
+            Item::new("a", "A", "Rust", Position::new(1.0, 1.0, 1.0))
+                .with_property("team", "platform"),
+            Item::new("b", "B", "Go", Position::new(-1.0, 1.0, 1.0))
+                .with_property("team", "platform"),
+        ];
+        let filter = RegionFilter {
+            north_west: false,
+            ..RegionFilter::default()
+        };
+        let colors = HashMap::new();
+
+        let lines = build_group_boxes(
+            &items,
+            filter,
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+            Some(("team", &colors, None)),
+        );
+
+        // "b" (North-West) is filtered out, leaving only one visible
+        // "platform" member — not enough for a box.
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn item_matches_search_is_case_insensitive_and_checks_name_tag_and_properties() {
         let item = Item::new("a", "net_scanner", "Rust", Position::new(0.0, 0.0, 0.0))
             .with_property("role", "network discovery");
 

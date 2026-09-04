@@ -1,144 +1,8 @@
 [
   {
-    "id": "reporting-cli",
-    "name": "reporting-cli",
-    "language": "Python",
-    "position": {
-      "x": 3.5,
-      "y": -0.5,
-      "z": -5.0
-    },
-    "properties": {
-      "loc": "900",
-      "role": "batch reports",
-      "status": "stable",
-      "team": "data"
-    },
-    "links": []
-  },
-  {
-    "id": "auth-gateway",
-    "name": "auth-gateway",
-    "language": "Go",
-    "position": {
-      "x": -5.0,
-      "y": 1.0,
-      "z": -2.5
-    },
-    "properties": {
-      "loc": "1600",
-      "role": "authn/authz",
-      "status": "stable",
-      "team": "backend"
-    },
-    "links": []
-  },
-  {
-    "id": "signal-decoder",
-    "name": "signal-decoder",
-    "language": "C++",
-    "position": {
-      "x": -3.0,
-      "y": -2.5,
-      "z": 5.5
-    },
-    "properties": {
-      "loc": "4700",
-      "role": "RF signal decoding",
-      "status": "beta",
-      "team": "platform"
-    },
-    "links": []
-  },
-  {
-    "id": "billing-service",
-    "name": "billing-service",
-    "language": "Java",
-    "position": {
-      "x": 5.5,
-      "y": -1.5,
-      "z": 1.5
-    },
-    "properties": {
-      "loc": "6400",
-      "role": "usage billing",
-      "status": "stable",
-      "team": "backend"
-    },
-    "links": []
-  },
-  {
-    "id": "map-viewer",
-    "name": "map-viewer-web",
-    "language": "TypeScript",
-    "position": {
-      "x": 3.0,
-      "y": 0.5,
-      "z": -5.5
-    },
-    "properties": {
-      "loc": "3300",
-      "role": "browser map client",
-      "status": "beta",
-      "team": "frontend"
-    },
-    "links": []
-  },
-  {
-    "id": "config-store",
-    "name": "config-store",
-    "language": "Go",
-    "position": {
-      "x": -4.0,
-      "y": -1.5,
-      "z": -3.5
-    },
-    "properties": {
-      "loc": "2200",
-      "role": "distributed config",
-      "status": "stable",
-      "team": "backend"
-    },
-    "links": []
-  },
-  {
-    "id": "topology-service",
-    "name": "topology-service",
-    "language": "Go",
-    "position": {
-      "x": -3.5,
-      "y": 0.5,
-      "z": -4.0
-    },
-    "properties": {
-      "loc": "2900",
-      "role": "graph indexing",
-      "status": "stable",
-      "team": "backend"
-    },
-    "links": []
-  },
-  {
-    "id": "legacy-collector",
-    "name": "legacy-collector",
-    "language": "Java",
-    "position": {
-      "x": 4.0,
-      "y": -2.0,
-      "z": 3.5
-    },
-    "properties": {
-      "loc": "9800",
-      "role": "SNMP polling",
-      "status": "maintenance",
-      "team": "platform"
-    },
-    "links": []
-  },
-  {
     "id": "alert-router",
     "name": "alert-router",
-    "language": "Elixir",
+    "tag": "Elixir",
     "position": {
       "x": -5.0,
       "y": -0.5,
@@ -153,18 +17,35 @@
     "links": []
   },
   {
-    "id": "net-scanner",
-    "name": "net_scanner",
-    "language": "Rust",
+    "id": "topology-service",
+    "name": "topology-service",
+    "tag": "Go",
     "position": {
-      "x": 4.0,
-      "y": 2.0,
-      "z": 3.0
+      "x": -3.5,
+      "y": 0.5,
+      "z": -4.0
     },
     "properties": {
-      "loc": "2100",
-      "role": "network discovery",
+      "loc": "2900",
+      "role": "graph indexing",
       "status": "stable",
+      "team": "backend"
+    },
+    "links": []
+  },
+  {
+    "id": "signal-decoder",
+    "name": "signal-decoder",
+    "tag": "C++",
+    "position": {
+      "x": -3.0,
+      "y": -2.5,
+      "z": 5.5
+    },
+    "properties": {
+      "loc": "4700",
+      "role": "RF signal decoding",
+      "status": "beta",
       "team": "platform"
     },
     "links": []
@@ -172,7 +53,7 @@
   {
     "id": "net-sniffer",
     "name": "net_sniffer",
-    "language": "Rust",
+    "tag": "Rust",
     "position": {
       "x": 5.5,
       "y": 1.0,
@@ -187,94 +68,9 @@
     "links": []
   },
   {
-    "id": "docs-site",
-    "name": "docs-site",
-    "language": "JavaScript",
-    "position": {
-      "x": 5.0,
-      "y": 0.5,
-      "z": -2.0
-    },
-    "properties": {
-      "loc": "1100",
-      "role": "documentation site",
-      "status": "stable",
-      "team": "frontend"
-    },
-    "links": []
-  },
-  {
-    "id": "dashboard",
-    "name": "dashboard",
-    "language": "TypeScript",
-    "position": {
-      "x": 4.5,
-      "y": 1.0,
-      "z": -3.5
-    },
-    "properties": {
-      "loc": "7200",
-      "role": "web console",
-      "status": "stable",
-      "team": "frontend"
-    },
-    "links": []
-  },
-  {
-    "id": "log-shipper",
-    "name": "log-shipper",
-    "language": "C++",
-    "position": {
-      "x": -4.5,
-      "y": -1.0,
-      "z": 4.0
-    },
-    "properties": {
-      "loc": "3100",
-      "role": "high-throughput log forwarder",
-      "status": "stable",
-      "team": "platform"
-    },
-    "links": []
-  },
-  {
-    "id": "anomaly-detector",
-    "name": "anomaly-detector",
-    "language": "Python",
-    "position": {
-      "x": -5.5,
-      "y": 2.5,
-      "z": 2.0
-    },
-    "properties": {
-      "loc": "5600",
-      "role": "ML anomaly scoring",
-      "status": "beta",
-      "team": "data"
-    },
-    "links": []
-  },
-  {
-    "id": "net-rf-mapper",
-    "name": "net_rf_mapper",
-    "language": "Rust",
-    "position": {
-      "x": 3.0,
-      "y": 3.5,
-      "z": 5.0
-    },
-    "properties": {
-      "loc": "3200",
-      "role": "3D RF visualizer",
-      "status": "stable",
-      "team": "platform"
-    },
-    "links": []
-  },
-  {
     "id": "mobile-app",
     "name": "mobile-companion",
-    "language": "Swift",
+    "tag": "Swift",
     "position": {
       "x": 4.0,
       "y": -1.5,
@@ -291,7 +87,7 @@
   {
     "id": "ingest-api",
     "name": "ingest-api",
-    "language": "Python",
+    "tag": "Python",
     "position": {
       "x": -4.0,
       "y": 1.5,
@@ -302,6 +98,210 @@
       "role": "telemetry ingest",
       "status": "stable",
       "team": "data"
+    },
+    "links": []
+  },
+  {
+    "id": "auth-gateway",
+    "name": "auth-gateway",
+    "tag": "Go",
+    "position": {
+      "x": -5.0,
+      "y": 1.0,
+      "z": -2.5
+    },
+    "properties": {
+      "loc": "1600",
+      "role": "authn/authz",
+      "status": "stable",
+      "team": "backend"
+    },
+    "links": []
+  },
+  {
+    "id": "config-store",
+    "name": "config-store",
+    "tag": "Go",
+    "position": {
+      "x": -4.0,
+      "y": -1.5,
+      "z": -3.5
+    },
+    "properties": {
+      "loc": "2200",
+      "role": "distributed config",
+      "status": "stable",
+      "team": "backend"
+    },
+    "links": []
+  },
+  {
+    "id": "net-rf-mapper",
+    "name": "net_rf_mapper",
+    "tag": "Rust",
+    "position": {
+      "x": 3.0,
+      "y": 3.5,
+      "z": 5.0
+    },
+    "properties": {
+      "loc": "3200",
+      "role": "3D RF visualizer",
+      "status": "stable",
+      "team": "platform"
+    },
+    "links": []
+  },
+  {
+    "id": "reporting-cli",
+    "name": "reporting-cli",
+    "tag": "Python",
+    "position": {
+      "x": 3.5,
+      "y": -0.5,
+      "z": -5.0
+    },
+    "properties": {
+      "loc": "900",
+      "role": "batch reports",
+      "status": "stable",
+      "team": "data"
+    },
+    "links": []
+  },
+  {
+    "id": "dashboard",
+    "name": "dashboard",
+    "tag": "TypeScript",
+    "position": {
+      "x": 4.5,
+      "y": 1.0,
+      "z": -3.5
+    },
+    "properties": {
+      "loc": "7200",
+      "role": "web console",
+      "status": "stable",
+      "team": "frontend"
+    },
+    "links": []
+  },
+  {
+    "id": "docs-site",
+    "name": "docs-site",
+    "tag": "JavaScript",
+    "position": {
+      "x": 5.0,
+      "y": 0.5,
+      "z": -2.0
+    },
+    "properties": {
+      "loc": "1100",
+      "role": "documentation site",
+      "status": "stable",
+      "team": "frontend"
+    },
+    "links": []
+  },
+  {
+    "id": "net-scanner",
+    "name": "net_scanner",
+    "tag": "Rust",
+    "position": {
+      "x": 4.0,
+      "y": 2.0,
+      "z": 3.0
+    },
+    "properties": {
+      "loc": "2100",
+      "role": "network discovery",
+      "status": "stable",
+      "team": "platform"
+    },
+    "links": []
+  },
+  {
+    "id": "legacy-collector",
+    "name": "legacy-collector",
+    "tag": "Java",
+    "position": {
+      "x": 4.0,
+      "y": -2.0,
+      "z": 3.5
+    },
+    "properties": {
+      "loc": "9800",
+      "role": "SNMP polling",
+      "status": "maintenance",
+      "team": "platform"
+    },
+    "links": []
+  },
+  {
+    "id": "anomaly-detector",
+    "name": "anomaly-detector",
+    "tag": "Python",
+    "position": {
+      "x": -5.5,
+      "y": 2.5,
+      "z": 2.0
+    },
+    "properties": {
+      "loc": "5600",
+      "role": "ML anomaly scoring",
+      "status": "beta",
+      "team": "data"
+    },
+    "links": []
+  },
+  {
+    "id": "billing-service",
+    "name": "billing-service",
+    "tag": "Java",
+    "position": {
+      "x": 5.5,
+      "y": -1.5,
+      "z": 1.5
+    },
+    "properties": {
+      "loc": "6400",
+      "role": "usage billing",
+      "status": "stable",
+      "team": "backend"
+    },
+    "links": []
+  },
+  {
+    "id": "map-viewer",
+    "name": "map-viewer-web",
+    "tag": "TypeScript",
+    "position": {
+      "x": 3.0,
+      "y": 0.5,
+      "z": -5.5
+    },
+    "properties": {
+      "loc": "3300",
+      "role": "browser map client",
+      "status": "beta",
+      "team": "frontend"
+    },
+    "links": []
+  },
+  {
+    "id": "log-shipper",
+    "name": "log-shipper",
+    "tag": "C++",
+    "position": {
+      "x": -4.5,
+      "y": -1.0,
+      "z": 4.0
+    },
+    "properties": {
+      "loc": "3100",
+      "role": "high-throughput log forwarder",
+      "status": "stable",
+      "team": "platform"
     },
     "links": []
   }

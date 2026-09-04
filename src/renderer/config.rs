@@ -54,6 +54,11 @@ pub struct RenderConfig {
     /// [`crate::renderer::run`] on exit regardless, for a caller that
     /// wants to persist it some other way.
     pub save_path: Option<PathBuf>,
+    /// The window's starting `(width, height)`, in logical pixels.
+    /// `None` (the default) keeps the original hardcoded 1280x800 — the
+    /// window is still ordinarily resizable by the user regardless, this
+    /// just controls where it starts out.
+    pub initial_window_size: Option<(u32, u32)>,
 }
 
 impl Default for RenderConfig {
@@ -69,6 +74,7 @@ impl Default for RenderConfig {
             axis_labels: AxisLabels::default(),
             region_labels: RegionLabels::default(),
             save_path: None,
+            initial_window_size: None,
         }
     }
 }

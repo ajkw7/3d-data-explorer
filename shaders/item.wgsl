@@ -21,6 +21,12 @@ struct VertexInput {
     // Per-instance: the item's language color (see Instance::color).
     @location(2)
     color: vec3<f32>,
+
+    // Per-instance: multiplies the per-vertex position on top of the
+    // "Cube size" slider already baked into it — the active "Scale
+    // boxes by" property, or 1.0 (see Instance::scale).
+    @location(3)
+    scale: f32,
 };
 
 struct VertexOutput {
@@ -43,7 +49,7 @@ struct VertexOutput {
 fn vs_main(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
 
-    let world_position = input.position + input.instance_position;
+    let world_position = input.position * input.scale + input.instance_position;
 
     out.clip_position = camera.view_proj * vec4<f32>(world_position, 1.0);
     out.world_position = world_position;

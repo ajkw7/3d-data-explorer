@@ -89,6 +89,8 @@ pub fn run(
         last_frame: Instant::now(),
         redraw_count: 0,
         last_heartbeat: Instant::now(),
+        ui_settle_until: None,
+        render_error_reported: false,
     };
 
     event_loop.run_app(&mut app)?;
@@ -264,7 +266,46 @@ struct App {
     /// line was printed.
     redraw_count: u64,
     last_heartbeat: Instant,
+
+    /// While `Some`, keep requesting redraws until this instant even
+    /// with nothing else going on — extended by [`UI_SETTLE_DURATION`]
+    /// every time an event egui actually reacted to comes through (see
+    /// `window_event`'s use of this). Covers egui's own collapsible-panel
+    /// open/close animation (`Style::animation_time`, ~0.2s): egui
+    /// requests exactly one immediate repaint the instant a "▼"/"▶" is
+    /// toggled, but the animation itself only advances by *elapsed
+    /// wall-clock time* between calls into egui and never re-requests a
+    /// repaint for the rest of its own duration (see `State::
+    /// egui_wants_repaint`'s doc comment for why that method alone can't
+    /// carry it) — without this, the event-driven (`ControlFlow::Wait`)
+    /// loop would render one frame barely past the click and then freeze
+    /// there until some unrelated event happened to wake it back up, at
+    /// which point the panel would jump most of the way to its final
+    /// state in that one frame instead of visibly easing into it.
+    /// Deliberately not narrowed to *which* event or *which* widget
+    /// caused it — egui doesn't expose "a collapse animation specifically
+    /// just started", and a plain timed window after any egui-consumed
+    /// event is simpler and safer than trying to infer that (egui's own
+    /// equivalent blanket option, `repaint_on_widget_change`, is
+    /// deliberately left off elsewhere in this file for exactly the
+    /// reason its own docs give: "may lead to endless repaints for an
+    /// unknown reason").
+    ui_settle_until: Option<Instant>,
+
+    /// Whether a `render()` failure has already been printed to stderr
+    /// once this session — see `handle_redraw`'s use of this. Caps an
+    /// otherwise-persistent GPU/surface failure to a single `eprintln!`
+    /// instead of one per redraw, while `log::error!` still fires every
+    /// time (for anyone who *does* have a logger configured to show it).
+    render_error_reported: bool,
 }
+
+/// How long [`App::ui_settle_until`] keeps forcing redraws past the last
+/// egui-consumed event — matches [`egui::Style::animation_time`]'s
+/// default (~0.2s) plus a small margin, so a collapse animation started
+/// right at the end of that window still gets to finish rather than
+/// being cut off a few frames early.
+const UI_SETTLE_DURATION: Duration = Duration::from_millis(250);
 
 impl App {
     /// Switches [`CameraMode`] and grabs/releases the cursor to match.
@@ -489,7 +530,7 @@ impl App {
         self.last_frame = now;
         self.redraw_count += 1;
 
-        // Diagnostic heartbeat (run with `RUST_LOG=vxl=debug` to see it):
+        // Diagnostic heartbeat (run with `RUST_LOG=dcv=debug` to see it):
         // proves whether `RedrawRequested` is still firing during a
         // "freeze" (a render-loop/present stall) or has stopped
         // altogether (an input-routing problem upstream of here, e.g.
@@ -527,6 +568,15 @@ impl App {
         // here beforehand.
         if let Err(err) = running.state.render() {
             log::error!("render failed: {err:?}");
+            // Same "guarantee visibility even with no logger configured"
+            // rationale as the two fatal-startup sites in `resumed`, but
+            // capped to once per session (`render_error_reported`) since,
+            // unlike those, a broken surface can keep failing on every
+            // subsequent redraw instead of exiting outright.
+            if !self.render_error_reported {
+                self.render_error_reported = true;
+                eprintln!("dcv: render failed: {err:?}");
+            }
         }
 
         // A smooth camera transition (bookmark jump, reframe, focus —
@@ -537,7 +587,22 @@ impl App {
         // then sit idle mid-transition until some unrelated event
         // happened to wake it back up. Checked *after* `render()`, which
         // is what just advanced (and, on the final frame, cleared) it.
-        if moving || running.state.is_transitioning_camera() {
+        //
+        // `egui_wants_repaint()` and `ui_settle_until` cover the same
+        // problem for egui's own internal animations — most visibly,
+        // every collapsible panel and section here easing open/closed
+        // over `Style::animation_time` when its "▼"/"▶" is clicked (see
+        // each one's own doc comment for why *both* are needed) — which
+        // would otherwise freeze mid-collapse the exact same way a
+        // camera transition would.
+        let settling = self
+            .ui_settle_until
+            .is_some_and(|deadline| Instant::now() < deadline);
+        if moving
+            || running.state.is_transitioning_camera()
+            || running.state.egui_wants_repaint()
+            || settling
+        {
             running.window.request_redraw();
         }
     }
@@ -549,14 +614,26 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let (width, height) = self
+            .render_config
+            .initial_window_size
+            .unwrap_or((1280, 800));
         let attributes = Window::default_attributes()
             .with_title(self.window_title.as_str())
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(width as f64, height as f64));
 
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
+                // `log::error!` alone prints nothing unless a logger's
+                // been initialized with a level that shows it (e.g.
+                // `RUST_LOG=warn`, `examples/viewer.rs`'s own default) —
+                // a caller that skipped that setup entirely would
+                // otherwise see the window just silently never appear.
+                // `eprintln!` guarantees this fatal failure is visible
+                // either way.
                 log::error!("window creation failed: {err}");
+                eprintln!("dcv: window creation failed: {err}");
                 event_loop.exit();
                 return;
             }
@@ -572,7 +649,9 @@ impl ApplicationHandler for App {
                 self.running = Some(Running { window, state });
             }
             Err(err) => {
+                // Same rationale as the window-creation failure above.
                 log::error!("renderer initialization failed: {err:?}");
+                eprintln!("dcv: renderer initialization failed: {err:?}");
                 event_loop.exit();
             }
         }
@@ -622,6 +701,17 @@ impl ApplicationHandler for App {
         // interaction that had been missed. `RedrawRequested` itself is
         // excluded so this can't loop forever requesting its own redraw.
         let is_redraw_request = matches!(event, WindowEvent::RedrawRequested);
+
+        // Extends the "keep redrawing a little longer" window on every
+        // real input event, same unconditional-rather-than-per-arm
+        // reasoning as the redraw request just above — see
+        // `ui_settle_until`'s own doc comment for exactly what this
+        // covers (egui's own collapsible-panel open/close animation,
+        // which needs several more frames past whichever single event
+        // triggered it to actually finish easing open or closed).
+        if !is_redraw_request {
+            self.ui_settle_until = Some(Instant::now() + UI_SETTLE_DURATION);
+        }
 
         match event {
             WindowEvent::CloseRequested => {
