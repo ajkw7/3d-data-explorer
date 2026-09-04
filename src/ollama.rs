@@ -1,13 +1,18 @@
-//! Generating item-graph data with a local Ollama model: the HTTP call
-//! ([`generate_graph`]) and the parser that turns whatever text the
-//! model produced into [`GeneratedItem`]s ([`parse_graph_response`]),
-//! kept separate so the parser — the part actually worth testing
-//! thoroughly, since model output is never fully trustworthy — doesn't
-//! need a running Ollama server or network access to exercise.
+//! Two local-Ollama-backed features, each split into an HTTP call and a
+//! parser for whatever text the model produced — the parser is the part
+//! actually worth testing thoroughly, since model output is never fully
+//! trustworthy, and kept separate so it's exercised directly without a
+//! running Ollama server or network access:
 //!
-//! [`generate_graph`] is meant to be called from a background thread
-//! (it blocks on network I/O), not the render loop — see
-//! `renderer::state::State`'s use of it.
+//! - [`generate_graph`]/[`parse_graph_response`]: generate a whole new
+//!   set of items from a free-text description.
+//! - [`suggest_property`]/[`parse_property_suggestions`]: guess a value
+//!   of one property for a batch of already-existing items (e.g. filling
+//!   in `team` for whichever items don't have it set).
+//!
+//! Both HTTP calls are meant to be run from a background thread (they
+//! block on network I/O), not the render loop — see
+//! `renderer::state::State`'s use of them.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -31,10 +36,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const SYSTEM_PROMPT: &str = "You generate 3D graph data as JSON only. \
     Respond with nothing but a JSON array (no markdown, no code fences, no \
     prose before or after it). Each element must have exactly this shape: \
-    {\"name\": string, \"language\": string, \"x\": number, \"y\": number, \
+    {\"name\": string, \"tag\": string, \"x\": number, \"y\": number, \
     \"z\": number, \"properties\": {\"key\": \"value\", ...}, \
-    \"links\": [string, ...]}. \"language\" should be a programming \
-    language. Spread positions roughly across -10 to 10 on each axis so \
+    \"links\": [string, ...]}. \"tag\" should be a short category label \
+    for the item, whatever best fits the kind of graph being described \
+    (e.g. a type, a brand, a programming language, ...). Spread positions \
+    roughly across -10 to 10 on each axis so \
     the layout is visually meaningful (e.g. group related items near each \
     other, separate unrelated ones). \"properties\" may be an empty \
     object if there's nothing else worth recording about an item. \
@@ -50,8 +57,8 @@ const SYSTEM_PROMPT: &str = "You generate 3D graph data as JSON only. \
 pub struct GeneratedItem {
     /// The item's display name.
     pub name: String,
-    /// The item's programming language.
-    pub language: String,
+    /// The item's tag.
+    pub tag: String,
     /// The item's world-space position.
     pub position: Position,
     /// Free-form properties the model chose to attach.
@@ -128,8 +135,8 @@ struct GenerateResponse {
 struct RawItem {
     #[serde(default = "default_name")]
     name: String,
-    #[serde(default = "default_language")]
-    language: String,
+    #[serde(default = "default_tag")]
+    tag: String,
     #[serde(default)]
     x: f32,
     #[serde(default)]
@@ -146,7 +153,7 @@ fn default_name() -> String {
     "Unnamed".to_owned()
 }
 
-fn default_language() -> String {
+fn default_tag() -> String {
     "Unknown".to_owned()
 }
 
@@ -154,7 +161,7 @@ impl From<RawItem> for GeneratedItem {
     fn from(raw: RawItem) -> Self {
         Self {
             name: raw.name,
-            language: raw.language,
+            tag: raw.tag,
             position: Position::new(raw.x, raw.y, raw.z),
             properties: raw.properties,
             links: raw.links,
@@ -162,23 +169,21 @@ impl From<RawItem> for GeneratedItem {
     }
 }
 
-/// Requests a generated graph from a local Ollama server and parses the
-/// result. Blocks on network I/O — call this from a background thread,
-/// not the render loop.
+/// Sends `system`/`prompt` to Ollama's `/api/generate` endpoint
+/// (non-streaming, `format: "json"`) and returns the model's raw
+/// `response` text — the HTTP mechanics shared by [`generate_graph`] and
+/// [`suggest_property`], which differ only in what they ask for and how
+/// they parse whatever comes back. Blocks on network I/O — call this
+/// from a background thread, not the render loop.
 ///
 /// `host` is the server's base URL (e.g. `http://localhost:11434`,
 /// Ollama's own default); `model` is any model name already pulled
-/// there (e.g. `llama3.2`); `prompt` describes the graph to generate
-/// (e.g. "a microservices architecture for an online store").
-pub fn generate_graph(
-    host: &str,
-    model: &str,
-    prompt: &str,
-) -> Result<Vec<GeneratedItem>, OllamaError> {
+/// there (e.g. `llama3.2`).
+fn call_ollama(host: &str, model: &str, system: &str, prompt: &str) -> Result<String, OllamaError> {
     let url = format!("{}/api/generate", host.trim_end_matches('/'));
     let body = GenerateRequest {
         model,
-        system: SYSTEM_PROMPT,
+        system,
         prompt,
         stream: false,
         format: "json",
@@ -209,20 +214,32 @@ pub fn generate_graph(
         OllamaError::InvalidEnvelope(format!("{err} (response: {})", truncate(&text, 300)))
     })?;
 
-    parse_graph_response(&envelope.response)
+    Ok(envelope.response)
 }
 
-/// Parses a model's raw generated text into items — the part of
-/// [`generate_graph`] that doesn't need a network at all, so it's
-/// exercised directly by this module's tests instead of only implicitly
-/// through a live Ollama call.
+/// Requests a generated graph from a local Ollama server and parses the
+/// result. Blocks on network I/O — call this from a background thread,
+/// not the render loop.
 ///
-/// Tolerant of the model wrapping its JSON in a markdown code fence
-/// despite being told not to, and of the top level being an object with
-/// the item array nested in it (e.g. `{"items": [...]}`) rather than a
-/// bare array — both observed often enough in practice to be worth
-/// handling rather than failing outright.
-pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError> {
+/// `host`/`model` name the Ollama server/model to call; `prompt` describes
+/// the graph to generate (e.g. "a microservices architecture for an
+/// online store").
+pub fn generate_graph(
+    host: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<Vec<GeneratedItem>, OllamaError> {
+    parse_graph_response(&call_ollama(host, model, SYSTEM_PROMPT, prompt)?)
+}
+
+/// Parses `raw` as JSON and returns the array within it — a bare array,
+/// or the first array-valued field found in a top-level object (e.g.
+/// `{"items": [...]}`) — tolerant of the model wrapping it in a markdown
+/// code fence despite being told not to. Both quirks are observed often
+/// enough in practice to be worth handling rather than failing outright.
+/// Shared by [`parse_graph_response`] and [`parse_property_suggestions`],
+/// which only differ in what shape each array *element* must have.
+fn parse_json_array(raw: &str) -> Result<Vec<serde_json::Value>, OllamaError> {
     let text = strip_code_fence(raw);
 
     let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
@@ -232,8 +249,8 @@ pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError
         ))
     })?;
 
-    let array = match value {
-        serde_json::Value::Array(items) => items,
+    match value {
+        serde_json::Value::Array(items) => Ok(items),
         serde_json::Value::Object(fields) => fields
             .into_values()
             .find_map(|field| match field {
@@ -244,16 +261,20 @@ pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError
                 OllamaError::InvalidModelOutput(
                     "expected a JSON array of items, or an object containing one".to_owned(),
                 )
-            })?,
-        other => {
-            return Err(OllamaError::InvalidModelOutput(format!(
-                "expected a JSON array, got: {}",
-                truncate(&other.to_string(), 200)
-            )));
-        }
-    };
+            }),
+        other => Err(OllamaError::InvalidModelOutput(format!(
+            "expected a JSON array, got: {}",
+            truncate(&other.to_string(), 200)
+        ))),
+    }
+}
 
-    let items: Vec<GeneratedItem> = array
+/// Parses a model's raw generated text into items — the part of
+/// [`generate_graph`] that doesn't need a network at all, so it's
+/// exercised directly by this module's tests instead of only implicitly
+/// through a live Ollama call.
+pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError> {
+    let items: Vec<GeneratedItem> = parse_json_array(raw)?
         .into_iter()
         .filter_map(|value| serde_json::from_value::<RawItem>(value).ok())
         .map(GeneratedItem::from)
@@ -264,6 +285,102 @@ pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError
     }
 
     Ok(items)
+}
+
+/// One existing item's context sent to [`suggest_property`] — just
+/// enough for the model to make an informed guess, not the full `Item`
+/// shape (position, links, id) it has no use for.
+#[derive(Clone, Debug, Serialize)]
+pub struct ItemContext {
+    /// The item's display name — how a [`PropertySuggestion`] reports
+    /// back which item it's for, since this module has no ids of its
+    /// own to hand out (same name-based matching [`GeneratedItem::links`]
+    /// already relies on).
+    pub name: String,
+    /// The item's tag.
+    pub tag: String,
+    /// The item's other, already-known properties, for context.
+    pub properties: BTreeMap<String, String>,
+}
+
+/// One model-suggested value for a property on an existing item — a
+/// caller's problem to resolve `item_name` (raw model output) back to a
+/// real item, tolerating a name that doesn't match anything (invented or
+/// misspelled) or matches more than one item sharing that name, the same
+/// tolerance `renderer::state::State`'s handling of [`GeneratedItem::
+/// links`] already applies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertySuggestion {
+    /// Which item this suggestion is for, by name.
+    pub item_name: String,
+    /// The suggested value.
+    pub value: String,
+}
+
+/// A single suggestion as the model is instructed to produce it — like
+/// [`RawItem`], deliberately lenient (a missing field is just an empty
+/// string, not a parse failure) since [`parse_property_suggestions`]
+/// already drops anything with a blank name or value, whichever way it
+/// ended up blank.
+#[derive(Deserialize)]
+struct RawSuggestion {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: String,
+}
+
+/// Asks Ollama to guess a value of `property_key` for each of `items` —
+/// meant to be called with only the items currently missing that
+/// property (the caller's job to filter down to, since this module has
+/// no concept of "the current map" of its own), so the model isn't asked
+/// to redo work already done. Blocks on network I/O — call this from a
+/// background thread, same as [`generate_graph`].
+///
+/// `host`/`model` name the Ollama server/model to call, same as
+/// [`generate_graph`].
+pub fn suggest_property(
+    host: &str,
+    model: &str,
+    property_key: &str,
+    items: &[ItemContext],
+) -> Result<Vec<PropertySuggestion>, OllamaError> {
+    let system = format!(
+        "You suggest values for the \"{property_key}\" property of \
+        items in a 3D graph, given each one's name, tag, and other \
+        already-known properties. Respond with nothing but a JSON array \
+        (no markdown, no code fences, no prose before or after it) of \
+        objects shaped exactly like {{\"name\": string, \"value\": \
+        string}} — one entry per item you were given, \"name\" copied \
+        exactly as given and \"value\" your best guess for that item's \
+        \"{property_key}\". Keep each guess short (a few words at most). \
+        Skip an item entirely if you have no reasonable guess for it."
+    );
+    let items_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned());
+    let prompt = format!("Suggest \"{property_key}\" for each of these items:\n{items_json}");
+
+    parse_property_suggestions(&call_ollama(host, model, &system, &prompt)?)
+}
+
+/// Parses a model's raw text response to [`suggest_property`]'s request
+/// into [`PropertySuggestion`]s — the parser half, independently
+/// testable without a network the same way [`parse_graph_response`] is.
+pub fn parse_property_suggestions(raw: &str) -> Result<Vec<PropertySuggestion>, OllamaError> {
+    let suggestions: Vec<PropertySuggestion> = parse_json_array(raw)?
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<RawSuggestion>(value).ok())
+        .filter(|raw| !raw.name.is_empty() && !raw.value.is_empty())
+        .map(|raw| PropertySuggestion {
+            item_name: raw.name,
+            value: raw.value,
+        })
+        .collect();
+
+    if suggestions.is_empty() {
+        return Err(OllamaError::NoUsableItems);
+    }
+
+    Ok(suggestions)
 }
 
 /// Strips a single leading/trailing markdown code fence (` ```json` or
@@ -297,11 +414,11 @@ mod tests {
 
     #[test]
     fn parses_a_bare_json_array() {
-        let items = parse_graph_response(r#"[{"name":"a","language":"Rust","x":1.0,"y":2.0,"z":3.0,"properties":{"role":"scanner"}}]"#).unwrap();
+        let items = parse_graph_response(r#"[{"name":"a","tag":"Rust","x":1.0,"y":2.0,"z":3.0,"properties":{"role":"scanner"}}]"#).unwrap();
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "a");
-        assert_eq!(items[0].language, "Rust");
+        assert_eq!(items[0].tag, "Rust");
         assert_eq!(items[0].position, Position::new(1.0, 2.0, 3.0));
         assert_eq!(
             items[0].properties.get("role").map(String::as_str),
@@ -311,31 +428,31 @@ mod tests {
 
     #[test]
     fn strips_a_markdown_code_fence() {
-        let raw = "```json\n[{\"name\":\"a\",\"language\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
+        let raw = "```json\n[{\"name\":\"a\",\"tag\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
         let items = parse_graph_response(raw).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].language, "Go");
+        assert_eq!(items[0].tag, "Go");
     }
 
     #[test]
     fn strips_a_plain_code_fence_without_a_language_tag() {
-        let raw = "```\n[{\"name\":\"a\",\"language\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
+        let raw =
+            "```\n[{\"name\":\"a\",\"tag\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
         let items = parse_graph_response(raw).unwrap();
         assert_eq!(items.len(), 1);
     }
 
     #[test]
     fn finds_an_item_array_nested_in_an_object() {
-        let raw =
-            r#"{"items":[{"name":"a","language":"Python","x":0,"y":0,"z":0,"properties":{}}]}"#;
+        let raw = r#"{"items":[{"name":"a","tag":"Python","x":0,"y":0,"z":0,"properties":{}}]}"#;
         let items = parse_graph_response(raw).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].language, "Python");
+        assert_eq!(items[0].tag, "Python");
     }
 
     #[test]
     fn skips_individual_malformed_items_but_keeps_the_rest() {
-        let raw = r#"[{"name":"good","language":"Rust","x":0,"y":0,"z":0,"properties":{}}, "not an object", 42]"#;
+        let raw = r#"[{"name":"good","tag":"Rust","x":0,"y":0,"z":0,"properties":{}}, "not an object", 42]"#;
         let items = parse_graph_response(raw).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "good");
@@ -346,7 +463,7 @@ mod tests {
         let items = parse_graph_response(r#"[{}]"#).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Unnamed");
-        assert_eq!(items[0].language, "Unknown");
+        assert_eq!(items[0].tag, "Unknown");
         assert_eq!(items[0].position, Position::new(0.0, 0.0, 0.0));
         assert!(items[0].links.is_empty());
     }
@@ -354,8 +471,8 @@ mod tests {
     #[test]
     fn parses_links_between_generated_items() {
         let raw = r#"[
-            {"name":"api","language":"Rust","x":0,"y":0,"z":0,"properties":{},"links":["db"]},
-            {"name":"db","language":"SQL","x":1,"y":0,"z":0,"properties":{}}
+            {"name":"api","tag":"Rust","x":0,"y":0,"z":0,"properties":{},"links":["db"]},
+            {"name":"db","tag":"SQL","x":1,"y":0,"z":0,"properties":{}}
         ]"#;
         let items = parse_graph_response(raw).unwrap();
 
@@ -399,5 +516,55 @@ mod tests {
     fn truncate_shortens_long_text_with_an_ellipsis() {
         let result = truncate(&"a".repeat(500), 10);
         assert_eq!(result, format!("{}...", "a".repeat(10)));
+    }
+
+    #[test]
+    fn parses_a_bare_array_of_suggestions() {
+        let raw = r#"[{"name":"api","value":"backend"},{"name":"web","value":"frontend"}]"#;
+        let suggestions = parse_property_suggestions(raw).unwrap();
+
+        assert_eq!(
+            suggestions,
+            vec![
+                PropertySuggestion {
+                    item_name: "api".to_owned(),
+                    value: "backend".to_owned(),
+                },
+                PropertySuggestion {
+                    item_name: "web".to_owned(),
+                    value: "frontend".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_tolerate_a_code_fence_and_a_nested_array_the_same_as_graph_responses() {
+        let fenced = "```json\n[{\"name\":\"a\",\"value\":\"x\"}]\n```";
+        assert_eq!(parse_property_suggestions(fenced).unwrap().len(), 1);
+
+        let nested = r#"{"suggestions":[{"name":"a","value":"x"}]}"#;
+        assert_eq!(parse_property_suggestions(nested).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn suggestions_drop_an_entry_with_a_blank_name_or_value() {
+        let raw = r#"[{"name":"a","value":"x"},{"name":"","value":"y"},{"name":"b","value":""}]"#;
+        let suggestions = parse_property_suggestions(raw).unwrap();
+
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].item_name, "a");
+    }
+
+    #[test]
+    fn suggestions_error_when_every_entry_is_unusable() {
+        let result = parse_property_suggestions(r#"[{"name":"","value":""}]"#);
+        assert!(matches!(result, Err(OllamaError::NoUsableItems)));
+    }
+
+    #[test]
+    fn suggestions_error_on_an_empty_array() {
+        let result = parse_property_suggestions("[]");
+        assert!(matches!(result, Err(OllamaError::NoUsableItems)));
     }
 }

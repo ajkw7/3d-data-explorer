@@ -1,9 +1,9 @@
-//! Item data: a world-space position, a programming language, and
+//! Item data: a world-space position, a short descriptive tag, and
 //! free-form properties, held in a sparse [`ItemMap`]. Also the compass
 //! [`RegionFilter`] items are filtered against, and the deterministic
-//! per-language color used for both the legend and the rendered cubes.
+//! per-tag color used for both the legend and the rendered cubes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::path::Path;
@@ -96,7 +96,7 @@ impl From<String> for ItemId {
     }
 }
 
-/// One placed item: identity, a programming language, a world position,
+/// One placed item: identity, a short descriptive tag, a world position,
 /// whatever extra key/value properties the caller wants shown in the
 /// inspector panel, and ids of other items it's connected to. `PartialEq`
 /// (structural — every field, id included) is what lets the renderer's
@@ -105,7 +105,7 @@ impl From<String> for ItemId {
 pub struct Item {
     id: ItemId,
     name: String,
-    language: String,
+    tag: String,
     position: Position,
     #[serde(default)]
     properties: BTreeMap<String, String>,
@@ -117,8 +117,8 @@ pub struct Item {
     /// detail, not something the UI exposes as a direction. `#[serde(
     /// default)]` so a file saved before this field existed still loads.
     /// A link whose target has since been deleted is left in place
-    /// rather than swept up (same tolerance `hidden_languages`/
-    /// `custom_colors` already show a vanished language) — it simply
+    /// rather than swept up (same tolerance `hidden_tags`/
+    /// `custom_colors` already show a vanished tag) — it simply
     /// stops being drawn (or shown in the Inspector as "(deleted
     /// item)") until either the id is removed by hand or an undo/import
     /// brings the target back.
@@ -132,13 +132,13 @@ impl Item {
     pub fn new(
         id: impl Into<ItemId>,
         name: impl Into<String>,
-        language: impl Into<String>,
+        tag: impl Into<String>,
         position: Position,
     ) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
-            language: language.into(),
+            tag: tag.into(),
             position,
             properties: BTreeMap::new(),
             links: Vec::new(),
@@ -161,10 +161,12 @@ impl Item {
         &self.name
     }
 
-    /// The programming language this item is tagged with — drives both
-    /// the rendered cube color and the language legend/filter.
-    pub fn language(&self) -> &str {
-        &self.language
+    /// The tag this item carries — drives both the rendered cube color
+    /// and the tag legend/filter. Free-form: an embedding app decides
+    /// what it represents (a programming language, a product brand, a
+    /// department, ...) — this crate has no built-in vocabulary for it.
+    pub fn tag(&self) -> &str {
+        &self.tag
     }
 
     /// This item's world-space position.
@@ -184,11 +186,11 @@ impl Item {
         &mut self.name
     }
 
-    /// Mutable access to the language — same rationale as
+    /// Mutable access to the tag — same rationale as
     /// [`Item::name_mut`]. Changing it moves the item to a different
     /// color/legend entry the next time instances are rebuilt.
-    pub fn language_mut(&mut self) -> &mut String {
-        &mut self.language
+    pub fn tag_mut(&mut self) -> &mut String {
+        &mut self.tag
     }
 
     /// Mutable access to the position — e.g. for per-axis numeric
@@ -427,10 +429,10 @@ pub fn bounding_box_of(positions: impl IntoIterator<Item = Position>) -> Option<
     Some(BoundingBox { min, max })
 }
 
-/// Sanity caps on JSON input, checked before it's parsed — this file may
-/// be hand-edited, so a corrupted or runaway-large file can't force
-/// unbounded allocation.
-const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+/// Sanity caps on input, checked before it's parsed — this file may be
+/// hand-edited (JSON or CSV alike), so a corrupted or runaway-large file
+/// can't force unbounded allocation.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 
 /// A sparse collection of items, keyed by [`ItemId`]: pushing a second
@@ -497,13 +499,170 @@ impl ItemMap {
         let path = path.as_ref();
 
         let len = std::fs::metadata(path)?.len();
-        if len > MAX_JSON_BYTES {
+        if len > MAX_FILE_BYTES {
             return Err(ItemMapError::TooLarge(len));
         }
 
         let file = File::open(path)?;
         let map: Self =
             serde_json::from_reader(BufReader::new(file)).map_err(ItemMapError::Decode)?;
+
+        if map.len() > MAX_ITEMS {
+            return Err(ItemMapError::TooManyItems(map.len()));
+        }
+
+        Ok(map)
+    }
+
+    /// Writes this map to `path` as CSV: fixed `id,name,tag,x,y,z,
+    /// links` columns, followed by one column per property key any item
+    /// actually uses — the same "properties are a schema shared by every
+    /// item" idea the renderer's own Inspector already applies (see
+    /// `renderer::state`'s per-frame property backfill), just
+    /// materialized as columns instead of per-item defaults, so a
+    /// property nobody sets at all doesn't get an all-empty column.
+    /// `links` is a `;`-separated list of target ids, since a plain CSV
+    /// cell can't hold a nested list. An alternative to
+    /// [`ItemMap::save_to_file`]'s JSON for pulling a map into (or out
+    /// of) a spreadsheet.
+    pub fn save_to_csv_file(&self, path: impl AsRef<Path>) -> Result<(), ItemMapError> {
+        // Sorted, not the `HashMap`'s own arbitrary order — a human
+        // opening the file (or diffing two exports) shouldn't see rows
+        // shuffled for no reason every time.
+        let mut items: Vec<&Item> = self.items.values().collect();
+        items.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+
+        let mut property_keys: BTreeSet<&str> = BTreeSet::new();
+        for item in &items {
+            property_keys.extend(item.properties().keys().map(String::as_str));
+        }
+
+        let file = File::create(path)?;
+        let mut writer = csv::Writer::from_writer(BufWriter::new(file));
+
+        let mut header: Vec<&str> = vec!["id", "name", "tag", "x", "y", "z", "links"];
+        header.extend(property_keys.iter().copied());
+        writer
+            .write_record(&header)
+            .map_err(ItemMapError::EncodeCsv)?;
+
+        for item in &items {
+            let position = item.position();
+            let links = item
+                .links()
+                .iter()
+                .map(ItemId::as_str)
+                .collect::<Vec<_>>()
+                .join(";");
+            let mut record = vec![
+                item.id().as_str().to_owned(),
+                item.name().to_owned(),
+                item.tag().to_owned(),
+                position.x.to_string(),
+                position.y.to_string(),
+                position.z.to_string(),
+                links,
+            ];
+            for key in &property_keys {
+                record.push(item.properties().get(*key).cloned().unwrap_or_default());
+            }
+            writer
+                .write_record(&record)
+                .map_err(ItemMapError::EncodeCsv)?;
+        }
+
+        // `Writer::drop` flushes but silently discards any error; flush
+        // explicitly so a real write failure surfaces, same reason
+        // `save_to_file` does for its own `BufWriter`.
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Reads a map previously written by [`ItemMap::save_to_csv_file`]
+    /// (or any hand-edited CSV in the same shape). `id` must be present
+    /// as a column — there's no reasonable id to fall back to — but
+    /// every other fixed column (`name`, `tag`, `x`, `y`, `z`,
+    /// `links`) is optional, defaulting the same way `Item`'s own
+    /// `#[serde(default)]` fields let a JSON file predating them still
+    /// load. Any column that isn't one of those seven becomes a property
+    /// key. A row with a blank `id` cell is skipped rather than failing
+    /// the whole file — CSV is, if anything, even more likely to be
+    /// hand-edited than `data/items.json` (see [`Item::links`]'s doc
+    /// comment on that file's own tolerance), and one bad row shouldn't
+    /// sink an otherwise-usable import.
+    pub fn load_from_csv_file(path: impl AsRef<Path>) -> Result<Self, ItemMapError> {
+        let path = path.as_ref();
+
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_FILE_BYTES {
+            return Err(ItemMapError::TooLarge(len));
+        }
+
+        let file = File::open(path)?;
+        let mut reader = csv::Reader::from_reader(BufReader::new(file));
+
+        let headers = reader.headers().map_err(ItemMapError::DecodeCsv)?.clone();
+        let column = |name: &str| headers.iter().position(|header| header == name);
+
+        let id_col = column("id").ok_or(ItemMapError::CsvMissingColumn("id"))?;
+        let name_col = column("name");
+        let tag_col = column("tag");
+        let x_col = column("x");
+        let y_col = column("y");
+        let z_col = column("z");
+        let links_col = column("links");
+        let property_cols: Vec<(usize, &str)> = headers
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| !matches!(*name, "id" | "name" | "tag" | "x" | "y" | "z" | "links"))
+            .collect();
+
+        let parse_axis = |column: Option<usize>, record: &csv::StringRecord| -> f32 {
+            column
+                .and_then(|index| record.get(index))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0.0)
+        };
+
+        let mut map = ItemMap::new();
+        for result in reader.records() {
+            let record = result.map_err(ItemMapError::DecodeCsv)?;
+
+            let Some(id) = record.get(id_col).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let name = name_col
+                .and_then(|c| record.get(c))
+                .filter(|value| !value.is_empty())
+                .unwrap_or(id);
+            let tag = tag_col.and_then(|c| record.get(c)).unwrap_or_default();
+            let position = Position::new(
+                parse_axis(x_col, &record),
+                parse_axis(y_col, &record),
+                parse_axis(z_col, &record),
+            );
+
+            let mut item = Item::new(id, name, tag, position);
+
+            if let Some(links) = links_col.and_then(|c| record.get(c)) {
+                for link in links.split(';') {
+                    let link = link.trim();
+                    if !link.is_empty() {
+                        item.links_mut().push(ItemId::from(link));
+                    }
+                }
+            }
+
+            for &(index, key) in &property_cols {
+                if let Some(value) = record.get(index)
+                    && !value.is_empty()
+                {
+                    item = item.with_property(key, value);
+                }
+            }
+
+            map.push(item);
+        }
 
         if map.len() > MAX_ITEMS {
             return Err(ItemMapError::TooManyItems(map.len()));
@@ -546,11 +705,11 @@ impl FromIterator<Item> for ItemMap {
     }
 }
 
-/// A stable, distinct-looking color for a language name, so the same
-/// language always renders the same color across a run without needing
-/// a hand-maintained palette table.
-pub fn language_color(language: &str) -> [f32; 3] {
-    let hash = fnv1a(language.as_bytes());
+/// A stable, distinct-looking color for a tag, so the same tag always
+/// renders the same color across a run without needing a hand-
+/// maintained palette table.
+pub fn tag_color(tag: &str) -> [f32; 3] {
+    let hash = fnv1a(tag.as_bytes());
     let hue = (hash % 360) as f32;
     hsv_to_rgb(hue, 0.62, 0.95)
 }
@@ -741,7 +900,7 @@ mod tests {
                 .with_property("role", "scanner"),
         );
 
-        let path = std::env::temp_dir().join(format!("vxl_test_{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("dcv_test_{}.json", std::process::id()));
         map.save_to_file(&path).unwrap();
         let loaded = ItemMap::load_from_file(&path).unwrap();
         std::fs::remove_file(&path).ok();
@@ -753,6 +912,88 @@ mod tests {
             item.properties().get("role").map(String::as_str),
             Some("scanner")
         );
+    }
+
+    #[test]
+    fn save_and_load_round_trips_through_csv() {
+        let mut map = ItemMap::new();
+        let mut a = Item::new("a", "Alpha", "Rust", Position::new(1.0, 2.0, 3.0))
+            .with_property("role", "scanner");
+        a.links_mut().push(ItemId::from("b"));
+        map.push(a);
+        map.push(Item::new("b", "Beta", "Go", Position::new(-1.0, 0.0, 4.0)));
+
+        let path = std::env::temp_dir().join(format!("dcv_test_{}.csv", std::process::id()));
+        map.save_to_csv_file(&path).unwrap();
+        let loaded = ItemMap::load_from_csv_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(loaded.len(), map.len());
+        let a = loaded.get(&ItemId::from("a")).unwrap();
+        assert_eq!(a.name(), "Alpha");
+        assert_eq!(a.tag(), "Rust");
+        assert_eq!(a.position(), Position::new(1.0, 2.0, 3.0));
+        assert_eq!(
+            a.properties().get("role").map(String::as_str),
+            Some("scanner")
+        );
+        assert_eq!(a.links(), &[ItemId::from("b")]);
+        // An empty cell under a property column some *other* item uses
+        // leaves that item without the key entirely, same as a JSON item
+        // that never had it — it's `renderer::state`'s per-frame
+        // backfill that turns "doesn't have it" into "has it, blank" for
+        // display, not something the model layer does itself.
+        let b = loaded.get(&ItemId::from("b")).unwrap();
+        assert_eq!(b.properties().get("role"), None);
+        assert!(b.links().is_empty());
+    }
+
+    #[test]
+    fn load_from_csv_file_skips_a_row_with_a_blank_id() {
+        let path =
+            std::env::temp_dir().join(format!("dcv_test_blank_id_{}.csv", std::process::id()));
+        std::fs::write(
+            &path,
+            "id,name,tag,x,y,z,links\n,Nameless,Rust,0,0,0,\nb,Beta,Go,1,1,1,\n",
+        )
+        .unwrap();
+
+        let loaded = ItemMap::load_from_csv_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.get(&ItemId::from("b")).is_some());
+    }
+
+    #[test]
+    fn load_from_csv_file_rejects_a_file_with_no_id_column() {
+        let path =
+            std::env::temp_dir().join(format!("dcv_test_no_id_col_{}.csv", std::process::id()));
+        std::fs::write(&path, "name,tag\nAlpha,Rust\n").unwrap();
+
+        let result = ItemMap::load_from_csv_file(&path);
+        std::fs::remove_file(&path).ok();
+
+        assert!(matches!(result, Err(ItemMapError::CsvMissingColumn("id"))));
+    }
+
+    #[test]
+    fn load_from_csv_file_defaults_missing_optional_columns() {
+        let path =
+            std::env::temp_dir().join(format!("dcv_test_defaults_{}.csv", std::process::id()));
+        // Only "id" — every other fixed column, and any property, is
+        // absent.
+        std::fs::write(&path, "id\na\n").unwrap();
+
+        let loaded = ItemMap::load_from_csv_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let item = loaded.get(&ItemId::from("a")).unwrap();
+        // Falls back to the id itself when "name" is missing.
+        assert_eq!(item.name(), "a");
+        assert_eq!(item.tag(), "");
+        assert_eq!(item.position(), Position::new(0.0, 0.0, 0.0));
+        assert!(item.links().is_empty());
     }
 
     #[test]
@@ -778,10 +1019,10 @@ mod tests {
         // a hand-edited or pre-existing `data/items.json` won't have a
         // "links" key at all.
         let path =
-            std::env::temp_dir().join(format!("vxl_test_no_links_{}.json", std::process::id()));
+            std::env::temp_dir().join(format!("dcv_test_no_links_{}.json", std::process::id()));
         std::fs::write(
             &path,
-            r#"[{"id":"a","name":"Alpha","language":"Rust","position":{"x":0.0,"y":0.0,"z":0.0}}]"#,
+            r#"[{"id":"a","name":"Alpha","tag":"Rust","position":{"x":0.0,"y":0.0,"z":0.0}}]"#,
         )
         .unwrap();
 
@@ -793,7 +1034,7 @@ mod tests {
 
     #[test]
     fn load_from_file_reports_decode_not_encode_on_malformed_json() {
-        let path = std::env::temp_dir().join(format!("vxl_test_bad_{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("dcv_test_bad_{}.json", std::process::id()));
         std::fs::write(&path, "not valid json").unwrap();
 
         let result = ItemMap::load_from_file(&path);
@@ -805,8 +1046,8 @@ mod tests {
     #[test]
     fn load_from_file_rejects_a_file_over_the_byte_cap_without_parsing_it() {
         let path =
-            std::env::temp_dir().join(format!("vxl_test_oversized_{}.json", std::process::id()));
-        std::fs::write(&path, vec![b'0'; MAX_JSON_BYTES as usize + 1]).unwrap();
+            std::env::temp_dir().join(format!("dcv_test_oversized_{}.json", std::process::id()));
+        std::fs::write(&path, vec![b'0'; MAX_FILE_BYTES as usize + 1]).unwrap();
 
         let result = ItemMap::load_from_file(&path);
         std::fs::remove_file(&path).ok();
@@ -815,9 +1056,9 @@ mod tests {
     }
 
     #[test]
-    fn language_color_is_deterministic_and_in_unit_range() {
-        let a = language_color("Rust");
-        let b = language_color("Rust");
+    fn tag_color_is_deterministic_and_in_unit_range() {
+        let a = tag_color("Rust");
+        let b = tag_color("Rust");
         assert_eq!(a, b);
         for c in a {
             assert!((0.0..=1.0).contains(&c));
@@ -825,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn language_color_differs_for_different_languages() {
-        assert_ne!(language_color("Rust"), language_color("Python"));
+    fn tag_color_differs_for_different_tags() {
+        assert_ne!(tag_color("Rust"), tag_color("Python"));
     }
 }

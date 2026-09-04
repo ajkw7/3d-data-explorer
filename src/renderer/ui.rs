@@ -1,26 +1,30 @@
-//! egui overlay: the region filter panel, the language legend (doubling
-//! as a per-language visibility toggle), the item inspector / compare
+//! egui overlay: the region filter panel, the tag legend (doubling
+//! as a per-tag visibility toggle), the item inspector / compare
 //! panel, and the projected compass direction labels.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::model::{
-    AxisLabels, Item, ItemId, Position, Quadrant, RegionFilter, RegionLabels, language_color,
+    AxisLabels, Item, ItemId, Position, Quadrant, RegionFilter, RegionLabels, tag_color,
 };
 
 use super::camera::Camera;
 use super::geometry::{
-    CompassDirection, compass_label_points, effective_language_color, item_is_visible,
+    CompassDirection, apply_contrast, compass_label_points, effective_tag_color, gradient_color,
+    item_is_visible,
 };
 use super::state::{
-    BulkEditForm, GenerationStatus, MAX_BOOKMARKS, MAX_CUBE_SCALE, MIN_CUBE_SCALE, NewItemForm,
-    NewPropertyForm, RegionCounts, SaveStatus, SettingsForm,
+    BulkEditForm, DEFAULT_NUMERIC_BUCKET_COUNT, GRADIENT_CONTRAST_RANGE, GenerationStatus,
+    GradientStyle, MAX_BOOKMARKS, MAX_CUBE_SCALE, MAX_FILTER_PRESETS, MIN_CUBE_SCALE,
+    NUMERIC_BUCKET_COUNT_RANGE, NewItemForm, NewPropertyForm, NumericBucket, RegionCounts,
+    SaveStatus, SettingsForm,
 };
 
 /// What the "Inspector" panel shows this frame. Mutually exclusive by
-/// construction in `State::render`: compare mode only happens when a
-/// *second* item is also selected, and editing only happens when it
-/// isn't — so there's never a moment where a mutable borrow of one item
+/// construction in `State::render`: editing only ever happens when
+/// nothing is being compared, and *some* compare variant only happens
+/// when a second item (or a multi-selection past a pair) makes one
+/// apply — so there's never a moment where a mutable borrow of one item
 /// and an immutable borrow of another, both drawn from `State::items`,
 /// would need to coexist.
 pub(super) enum InspectorTarget<'a> {
@@ -28,16 +32,36 @@ pub(super) enum InspectorTarget<'a> {
     None,
     /// One item selected — shown as a live editor.
     Edit(&'a mut Item),
-    /// Two items selected — shown as a read-only side-by-side diff.
+    /// Two items selected via Shift-click — shown as a read-only
+    /// side-by-side diff, including the straight-line distance between
+    /// them (which doesn't generalize cleanly past a pair, unlike
+    /// [`InspectorTarget::CompareMany`]'s per-field table).
     Compare(&'a Item, &'a Item),
+    /// More than two items multi-selected (Ctrl+click/Ctrl+drag) — shown
+    /// as a read-only table, one column per item, capped at
+    /// `MAX_COMPARE_ITEMS`. Takes priority over `Compare` when both
+    /// could apply, since building up a multi-selection past a pair is
+    /// the more deliberate, more recent-feeling action.
+    CompareMany(Vec<&'a Item>),
 }
 
+/// Converts a stored color to what to actually paint. `rgb` is treated
+/// as *linear* RGB, matching `egui::Rgba`'s own convention (and, via it,
+/// [`egui::widgets::color_picker::color_edit_button_rgb`]'s) — not as
+/// already-gamma-encoded display values. Doing the naive thing instead
+/// (scaling straight to `u8` with no gamma curve) is what made a
+/// hand-painted swatch and a `color_edit_button_rgb` preview next to it
+/// render as two visibly different colors for the exact same `[f32; 3]`
+/// value: this is the one, shared conversion every custom-painted swatch
+/// in this module goes through, so it always matches what egui's own
+/// color-picker button shows for the same value.
 fn color32(rgb: [f32; 3]) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
-        (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
-        (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+    egui::Rgba::from_rgb(
+        rgb[0].clamp(0.0, 1.0),
+        rgb[1].clamp(0.0, 1.0),
+        rgb[2].clamp(0.0, 1.0),
     )
+    .into()
 }
 
 /// Side length of the show/hide square button in [`draw_filter_row`] —
@@ -47,7 +71,14 @@ fn color32(rgb: [f32; 3]) -> egui::Color32 {
 /// plus two afterthoughts.
 const FILTER_BUTTON_SIZE: f32 = 20.0;
 
-/// One show/hide + color + rename row, shared by the "Languages" panel
+/// Shared minimum width for every window in the right-hand stack
+/// ("Items", "Properties" — see `draw_panels`'s doc comment) — without
+/// this, each auto-sizes to its own widest row and the stack's left edge
+/// zig-zags between them even though they're all anchored to the same
+/// right edge.
+const RIGHT_STACK_PANEL_WIDTH: f32 = 300.0;
+
+/// One show/hide + color + rename row, shared by the "Tags" panel
 /// and the generic per-property "Properties" panels below it (see
 /// `draw_property_filters`) — the same layout and interaction wherever a
 /// set of distinct values needs to be toggle-able and (locally)
@@ -61,7 +92,7 @@ const FILTER_BUTTON_SIZE: f32 = 20.0;
 /// longer value like "TypeScript".
 ///
 /// Doesn't know what "hidden" or "a custom color" mean for the caller's
-/// own value space (a language, or one property's value) — just renders
+/// own value space (a tag, or one property's value) — just renders
 /// the row against the state it's handed and reports back what was
 /// clicked, so callers with differently-shaped tracking maps can share
 /// one implementation and look identical while doing it.
@@ -126,6 +157,120 @@ fn draw_filter_row(
         (color_changed, color_reset)
     })
     .inner
+}
+
+/// One [`draw_filter_row`] per entry in `counts`, wiring each row's
+/// hidden/color/rename interactions back through `hidden_set`, `drafts`,
+/// and the three callbacks — the loop scaffolding shared by the
+/// "Tag" section (`draw_tag_rows`) and each categorical
+/// "Properties" section (`draw_property_filters`), which otherwise both
+/// hand-rolled it. `colors` is the caller's custom-color overrides (if
+/// any); a value missing from it falls back to `default_color`, the same
+/// two-step lookup `effective_tag_color` already does for tags
+/// specifically — this generalizes it to any value space.
+#[allow(clippy::too_many_arguments)]
+fn draw_categorical_rows(
+    ui: &mut egui::Ui,
+    counts: &BTreeMap<String, usize>,
+    hidden_set: &mut HashSet<String>,
+    colors: Option<&HashMap<String, [f32; 3]>>,
+    default_color: impl Fn(&str) -> [f32; 3],
+    drafts: &mut HashMap<String, String>,
+    mut on_color_changed: impl FnMut(String, [f32; 3]),
+    mut on_color_reset: impl FnMut(String),
+    mut on_rename: impl FnMut(String, String),
+) {
+    for (value, count) in counts {
+        let mut hidden = hidden_set.contains(value);
+        let custom_color = colors.and_then(|colors| colors.get(value)).copied();
+        let effective_color = custom_color.unwrap_or_else(|| default_color(value));
+        let draft = drafts.entry(value.clone()).or_insert_with(|| value.clone());
+
+        let (color_changed, color_reset) = draw_filter_row(
+            ui,
+            *count,
+            &mut hidden,
+            effective_color,
+            custom_color.is_some(),
+            draft,
+        );
+
+        if hidden {
+            hidden_set.insert(value.clone());
+        } else {
+            hidden_set.remove(value);
+        }
+        if let Some(color) = color_changed {
+            on_color_changed(value.clone(), color);
+        }
+        if color_reset {
+            on_color_reset(value.clone());
+        }
+
+        let new_value = draft.trim();
+        if !new_value.is_empty() && new_value != value && !counts.contains_key(new_value) {
+            on_rename(value.clone(), new_value.to_owned());
+        }
+    }
+}
+
+/// Formats one end of a numeric bucket's range for display — as a plain
+/// integer when it happens to land on one (the common case for
+/// something like `loc`), otherwise with a single decimal rather than
+/// `f64`'s full precision. `pub(super)` (not private) since `State::
+/// render`'s "Group boxes by" handling reuses it too, for the same
+/// bucket-range labels this module's own bucket rows already show.
+pub(super) fn format_range_bound(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+/// One show/hide row for a numeric property's bucket (see
+/// `state::numeric_buckets_for`) — simpler than [`draw_filter_row`]: no
+/// color picker (the color is this bucket's spot in the gradient, not
+/// something to assign) and no rename field (there's no single name for
+/// a range the way there is for a category's exact value) — just the
+/// toggle square, the range as a label, and the count.
+fn draw_bucket_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    count: usize,
+    hidden: &mut bool,
+    color: [f32; 3],
+) {
+    ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(FILTER_BUTTON_SIZE, FILTER_BUTTON_SIZE),
+            egui::Sense::click(),
+        );
+        let swatch_color = color32(color);
+        if *hidden {
+            ui.painter().rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.5, swatch_color),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            ui.painter().rect_filled(rect, 3.0, swatch_color);
+        }
+        let response = response.on_hover_text(if *hidden {
+            "Hidden — click to show"
+        } else {
+            "Visible — click to hide"
+        });
+        if response.clicked() {
+            *hidden = !*hidden;
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(format!("({count})")).small().weak());
+            ui.label(label);
+        });
+    });
 }
 
 /// A click that moves less than this many logical points between press
@@ -213,26 +358,45 @@ pub fn draw_panels(
     show_compass: &mut bool,
     show_connections: &mut bool,
     cube_scale: &mut f32,
+    filter_preset_names: &[String],
+    filter_preset_name_draft: &mut String,
+    filter_preset_save_clicked: &mut bool,
+    filter_preset_apply_requested: &mut Option<usize>,
+    filter_preset_remove_requested: &mut Option<usize>,
     show_help: &mut bool,
-    language_counts: &BTreeMap<String, usize>,
+    tag_counts: &BTreeMap<String, usize>,
     region_counts: &RegionCounts,
     filter: &mut RegionFilter,
     region_labels: &mut RegionLabels,
     axis_labels: &mut AxisLabels,
     show_axis_labels_panel: &mut bool,
-    hidden_languages: &mut HashSet<String>,
-    language_name_drafts: &mut HashMap<String, String>,
-    language_rename_requested: &mut Option<(String, String)>,
+    hidden_tags: &mut HashSet<String>,
+    tag_name_drafts: &mut HashMap<String, String>,
+    tag_rename_requested: &mut Option<(String, String)>,
     custom_colors: &HashMap<String, [f32; 3]>,
     color_override_requested: &mut Option<(String, [f32; 3])>,
     color_reset_requested: &mut Option<String>,
     property_value_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    numeric_property_buckets: &BTreeMap<String, Vec<NumericBucket>>,
+    numeric_averages: &BTreeMap<String, f64>,
+    hidden_numeric_buckets: &HashMap<String, HashSet<(u64, u64)>>,
+    bucket_hidden_requested: &mut Option<(String, (f64, f64), bool)>,
+    numeric_bucket_counts: &HashMap<String, usize>,
+    bucket_count_requested: &mut Option<(String, usize)>,
+    gradient_styles: &HashMap<String, GradientStyle>,
+    gradient_style_requested: &mut Option<(String, GradientStyle)>,
+    gradient_reset_requested: &mut Option<String>,
     hidden_property_values: &mut HashMap<String, HashSet<String>>,
     property_value_colors: &HashMap<String, HashMap<String, [f32; 3]>>,
+    color_by_property: &mut Option<String>,
+    size_by_property: &mut Option<String>,
+    group_by_property: &mut Option<String>,
     property_color_override_requested: &mut Option<(String, String, [f32; 3])>,
     property_color_reset_requested: &mut Option<(String, String)>,
     property_value_drafts: &mut HashMap<String, HashMap<String, String>>,
     property_rename_requested: &mut Option<(String, String, String)>,
+    property_key_drafts: &mut HashMap<String, String>,
+    property_key_rename_requested: &mut Option<(String, String)>,
     visible_items: &[(ItemId, String, String)],
     selected_id: Option<&ItemId>,
     compare_id: Option<&ItemId>,
@@ -244,7 +408,8 @@ pub fn draw_panels(
     multi_select_clear_requested: &mut bool,
     bulk_edit_form: &mut BulkEditForm,
     bulk_move_requested: &mut bool,
-    bulk_set_language_requested: &mut bool,
+    bulk_set_tag_requested: &mut bool,
+    bulk_set_property_requested: &mut bool,
     multi_focus_requested: &mut bool,
     inspector_target: InspectorTarget<'_>,
     other_items: &[(ItemId, String)],
@@ -262,8 +427,16 @@ pub fn draw_panels(
     generation_status: &GenerationStatus,
     generation_in_progress: bool,
     generate_clicked: &mut bool,
+    generate_cancel_clicked: &mut bool,
+    suggest_property_key: &mut String,
+    suggest_missing_count: Option<usize>,
+    suggestion_status: &GenerationStatus,
+    suggestion_in_progress: bool,
+    suggest_property_clicked: &mut bool,
+    suggest_cancel_clicked: &mut bool,
     save_available: bool,
     save_status: &SaveStatus,
+    save_in_progress: bool,
     save_clicked: &mut bool,
     undo_available: bool,
     redo_available: bool,
@@ -275,10 +448,16 @@ pub fn draw_panels(
     redo_to_requested: &mut Option<usize>,
     export_path_draft: &mut String,
     export_status: &SaveStatus,
+    export_in_progress: bool,
     export_clicked: &mut bool,
     import_path_draft: &mut String,
     import_status: &SaveStatus,
+    import_in_progress: bool,
     import_clicked: &mut bool,
+    screenshot_path_draft: &mut String,
+    screenshot_status: &SaveStatus,
+    screenshot_clicked: &mut bool,
+    dark_mode: &mut bool,
     bookmark_names: &[String],
     bookmark_name_draft: &mut String,
     bookmark_save_clicked: &mut bool,
@@ -305,7 +484,7 @@ pub fn draw_panels(
     // since each `top` is computed from the *actual* rect the previous
     // call just returned, in this same pass.
     //
-    // Axis Labels, Languages, Add Item, Settings, and Bookmarks all start
+    // Axis Labels, Tags, Add Item, Settings, and Bookmarks all start
     // *collapsed* (`default_open(false)`) — that first-run choice, not
     // whether a panel is collapsible at all, is what actually keeps the
     // initial view from being wall-to-wall floating windows; after that,
@@ -319,6 +498,11 @@ pub fn draw_panels(
         show_compass,
         show_connections,
         cube_scale,
+        filter_preset_names,
+        filter_preset_name_draft,
+        filter_preset_save_clicked,
+        filter_preset_apply_requested,
+        filter_preset_remove_requested,
     );
     panel_rects.extend(search_rect);
 
@@ -351,23 +535,25 @@ pub fn draw_panels(
         delete_requested,
         duplicate_requested,
         focus_requested,
+        multi_focus_requested,
+        multi_select_clear_requested,
         remove_property_key,
         new_property_form,
         all_property_keys,
-        custom_colors,
         other_items,
         inspector_top,
     ));
 
     // Right stack: Items (which also hosts "Add item" — see
-    // `draw_item_list`'s doc comment) -> Languages -> Properties. "Items"
-    // comes first since it (like Search) is about finding/selecting a
-    // specific item by name rather than editing the map's structure,
-    // which is what Languages/Properties are about; Languages before
-    // Properties since every item has a language but properties are
-    // optional, and Properties (see `draw_property_filters`) is just
-    // Languages' same show/hide/color/rename idea generalized to every
-    // other property key in use.
+    // `draw_item_list`'s doc comment) -> Properties. "Items" comes first
+    // since it (like Search) is about finding/selecting a specific item
+    // by name rather than editing the map's structure, which is what
+    // Properties is about; Properties itself hosts a "Tag" section
+    // (every item has exactly one, so it leads) alongside one section
+    // per other property key in use (`role`, `team`, `loc`, ...) — the
+    // same show/hide/color/rename idea, generalized, rather than
+    // Tag getting its own separate window (see
+    // `draw_property_filters`).
     let (item_list_rect, submitted) = draw_item_list(
         ctx,
         visible_items,
@@ -381,51 +567,89 @@ pub fn draw_panels(
         multi_select_clear_requested,
         bulk_edit_form,
         bulk_move_requested,
-        bulk_set_language_requested,
+        bulk_set_tag_requested,
+        bulk_set_property_requested,
         multi_focus_requested,
         new_item_form,
     );
     panel_rects.extend(item_list_rect);
     *item_submitted = submitted;
 
-    let legend_top = item_list_rect.map_or(12.0, |rect| rect.max.y + 12.0);
-    let legend_rect = draw_legend(
+    let properties_top = item_list_rect.map_or(12.0, |rect| rect.max.y + 12.0);
+    let properties_rect = draw_property_filters(
         ctx,
-        language_counts,
-        hidden_languages,
-        language_name_drafts,
-        language_rename_requested,
+        tag_counts,
+        hidden_tags,
+        tag_name_drafts,
+        tag_rename_requested,
         custom_colors,
         color_override_requested,
         color_reset_requested,
-        legend_top,
-    );
-    panel_rects.extend(legend_rect);
-
-    let properties_top = legend_rect.map_or(legend_top, |rect| rect.max.y + 12.0);
-    let properties_rect = draw_property_filters(
-        ctx,
         property_value_counts,
+        numeric_property_buckets,
+        hidden_numeric_buckets,
+        bucket_hidden_requested,
+        numeric_bucket_counts,
+        bucket_count_requested,
+        gradient_styles,
+        gradient_style_requested,
+        gradient_reset_requested,
         hidden_property_values,
         property_value_colors,
+        color_by_property,
+        size_by_property,
+        group_by_property,
         property_color_override_requested,
         property_color_reset_requested,
         property_value_drafts,
         property_rename_requested,
+        property_key_drafts,
+        property_key_rename_requested,
         properties_top,
     );
     panel_rects.extend(properties_rect);
 
+    let stats_top = properties_rect.map_or(properties_top, |rect| rect.max.y + 12.0);
+    let stats_rect = draw_stats(
+        ctx,
+        total_item_count,
+        tag_counts,
+        region_counts,
+        property_value_counts,
+        numeric_property_buckets,
+        numeric_averages,
+        stats_top,
+    );
+    panel_rects.extend(stats_rect);
+
     // Its own corner (bottom-right), independent of both stacks above —
     // nothing else is positioned relative to it, so it doesn't matter
     // that it's collapsible/variable-size.
-    let (settings_rect, generate, save, undo, redo, export, import, clear_all) = draw_settings(
+    let (
+        settings_rect,
+        generate,
+        generate_cancel,
+        save,
+        undo,
+        redo,
+        export,
+        import,
+        clear_all,
+        suggest,
+        suggest_cancel,
+        screenshot,
+    ) = draw_settings(
         ctx,
         settings,
         generation_status,
         generation_in_progress,
+        suggest_property_key,
+        suggest_missing_count,
+        suggestion_status,
+        suggestion_in_progress,
         save_available,
         save_status,
+        save_in_progress,
         undo_available,
         redo_available,
         undo_labels,
@@ -434,18 +658,27 @@ pub fn draw_panels(
         redo_to_requested,
         export_path_draft,
         export_status,
+        export_in_progress,
         import_path_draft,
         import_status,
+        import_in_progress,
+        screenshot_path_draft,
+        screenshot_status,
+        dark_mode,
         total_item_count,
     );
     panel_rects.extend(settings_rect);
     *generate_clicked = generate;
+    *generate_cancel_clicked = generate_cancel;
     *save_clicked = save;
     *undo_clicked = undo;
     *redo_clicked = redo;
     *export_clicked = export;
     *import_clicked = import;
     *clear_all_clicked = clear_all;
+    *suggest_property_clicked = suggest;
+    *suggest_cancel_clicked = suggest_cancel;
+    *screenshot_clicked = screenshot;
 
     // Its own corner too (bottom-left), for the same reason.
     let bookmarks_rect = draw_bookmarks(
@@ -461,9 +694,9 @@ pub fn draw_panels(
     panel_rects
 }
 
-/// A live text filter, in addition to the region/language filters: an
+/// A live text filter, in addition to the region/tag filters: an
 /// item must also match `query` (see `geometry::item_matches_search`,
-/// case-insensitive against name, language, and property keys/values) to
+/// case-insensitive against name, tag, and property keys/values) to
 /// be drawn, pickable, or labeled. Deliberately doesn't reframe the
 /// camera as it narrows down (unlike the region filter — see
 /// `State::render`'s reasoning), since that would mean jerking the
@@ -474,6 +707,7 @@ pub fn draw_panels(
 /// connections" — grouped here rather than in their own panel since all
 /// three are about managing what the 3D view shows, not about the item
 /// *data* itself the way the other panels are.
+#[allow(clippy::too_many_arguments)]
 fn draw_search(
     ctx: &egui::Context,
     query: &mut String,
@@ -481,6 +715,11 @@ fn draw_search(
     show_compass: &mut bool,
     show_connections: &mut bool,
     cube_scale: &mut f32,
+    filter_preset_names: &[String],
+    filter_preset_name_draft: &mut String,
+    filter_preset_save_clicked: &mut bool,
+    filter_preset_apply_requested: &mut Option<usize>,
+    filter_preset_remove_requested: &mut Option<usize>,
 ) -> Option<egui::Rect> {
     egui::Window::new("Search")
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 12.0))
@@ -489,7 +728,7 @@ fn draw_search(
             ui.horizontal(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(query)
-                        .hint_text("name, language, or property...")
+                        .hint_text("name, tag, or property...")
                         .desired_width(200.0),
                 );
                 suppress_click_jitter_selection(ui, &response);
@@ -508,8 +747,83 @@ fn draw_search(
                     .small()
                     .weak(),
             );
+
+            ui.separator();
+            ui.collapsing("Filter presets", |ui| {
+                draw_filter_presets(
+                    ui,
+                    filter_preset_names,
+                    filter_preset_name_draft,
+                    filter_preset_save_clicked,
+                    filter_preset_apply_requested,
+                    filter_preset_remove_requested,
+                );
+            });
         })
         .map(|response| response.response.rect)
+}
+
+/// Save/apply/remove a named snapshot of every current filter — region,
+/// hidden tags, hidden property values/buckets, search query, and
+/// "color boxes by" (see `state::FilterPreset`'s own doc comment for
+/// exactly what's captured) — the same "save a view, come back to it
+/// later" idea `draw_bookmarks` gives the camera, applied to *what's
+/// currently shown* instead of *where the camera is*. Nested inside
+/// "Search" (see `draw_search`'s doc comment) rather than its own
+/// floating window, since every filter it snapshots either lives in
+/// "Search" itself or is reachable from it, and a new top-level window
+/// would need its own place in the corner layout for no real benefit.
+fn draw_filter_presets(
+    ui: &mut egui::Ui,
+    preset_names: &[String],
+    name_draft: &mut String,
+    save_clicked: &mut bool,
+    apply_requested: &mut Option<usize>,
+    remove_requested: &mut Option<usize>,
+) {
+    ui.label(
+        egui::RichText::new("Save the region/tag/property/search filters currently in effect")
+            .small()
+            .weak(),
+    );
+
+    let can_save = preset_names.len() < MAX_FILTER_PRESETS;
+    ui.horizontal(|ui| {
+        let response = ui.add_enabled(
+            can_save,
+            egui::TextEdit::singleline(name_draft)
+                .hint_text("name (optional)")
+                .desired_width(110.0),
+        );
+        suppress_click_jitter_selection(ui, &response);
+        ui.add_enabled_ui(can_save, |ui| {
+            if ui.button("Save current filters").clicked() {
+                *save_clicked = true;
+            }
+        });
+    });
+    if !can_save {
+        ui.label(
+            egui::RichText::new(format!("Up to {MAX_FILTER_PRESETS} presets"))
+                .small()
+                .weak(),
+        );
+    }
+
+    if !preset_names.is_empty() {
+        ui.separator();
+        for (index, name) in preset_names.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if ui.small_button("Apply").clicked() {
+                    *apply_requested = Some(index);
+                }
+                if ui.small_button("x").clicked() {
+                    *remove_requested = Some(index);
+                }
+            });
+        }
+    }
 }
 
 /// The "Help" panel: a static reference for every keyboard shortcut,
@@ -535,14 +849,15 @@ fn draw_help(ctx: &egui::Context, show: &mut bool) -> Option<egui::Rect> {
             });
             ui.separator();
 
-            const SHORTCUTS: [(&str, &str); 18] = [
+            const SHORTCUTS: [(&str, &str); 21] = [
                 ("H", "Toggle this help"),
                 ("F", "Toggle free-fly camera"),
                 ("R", "Reframe camera on visible items"),
                 ("F11", "Toggle fullscreen"),
                 ("Ctrl+S", "Save (if a save path is configured)"),
                 ("Ctrl+Z", "Undo"),
-                ("Ctrl+Shift+Z", "Redo"),
+                ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
+                ("Ctrl+D", "Duplicate the selected item"),
                 ("1-9", "Jump to a saved camera bookmark"),
                 ("Tab / Shift+Tab", "Cycle selection forward / backward"),
                 ("Delete / Backspace", "Delete the selected item"),
@@ -552,6 +867,14 @@ fn draw_help(ctx: &egui::Context, show: &mut bool) -> Option<egui::Rect> {
                 ("Double-click", "Focus the camera on that item"),
                 ("Ctrl+Drag", "Box-select items into the multi-selection"),
                 ("Ctrl+A", "Add every visible item to the multi-selection"),
+                (
+                    "Ctrl+Click (Items list)",
+                    "Add/remove that row in the multi-selection",
+                ),
+                (
+                    "Ctrl+Shift+Click (Items list)",
+                    "Extend the multi-selection as a range",
+                ),
                 ("WASD / Space / Shift", "Move (free-fly mode)"),
                 ("Scroll", "Zoom (orbit) / fly speed (free-fly)"),
             ];
@@ -765,7 +1088,7 @@ fn draw_axis_labels(
 /// intended way to get under this, not scrolling past it.
 const MAX_ITEM_LIST_ROWS: usize = 500;
 
-/// A scrollable list of every item passing the region/language/search
+/// A scrollable list of every item passing the region/tag/search
 /// filters (`visible_items`, precomputed by the caller — see
 /// `geometry::item_is_visible`, the same predicate that decides what's
 /// drawn and pickable in 3D), so an item can be selected by name instead
@@ -801,7 +1124,8 @@ fn draw_item_list(
     multi_select_clear_requested: &mut bool,
     bulk_edit_form: &mut BulkEditForm,
     bulk_move_requested: &mut bool,
-    bulk_set_language_requested: &mut bool,
+    bulk_set_tag_requested: &mut bool,
+    bulk_set_property_requested: &mut bool,
     multi_focus_requested: &mut bool,
     new_item_form: &mut NewItemForm,
 ) -> (Option<egui::Rect>, bool) {
@@ -811,6 +1135,7 @@ fn draw_item_list(
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
         .resizable(false)
         .show(ctx, |ui| {
+            ui.set_min_width(RIGHT_STACK_PANEL_WIDTH);
             if visible_items.is_empty() {
                 ui.label(
                     egui::RichText::new("No items match the current filters")
@@ -847,14 +1172,14 @@ fn draw_item_list(
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (id, name, language) in visible_items.iter().take(MAX_ITEM_LIST_ROWS) {
+                        for (id, name, tag) in visible_items.iter().take(MAX_ITEM_LIST_ROWS) {
                             let is_shown = Some(id) == selected_id || Some(id) == compare_id;
                             let marker = if multi_selected.contains(id) {
                                 "☑ "
                             } else {
                                 ""
                             };
-                            let text = format!("{marker}{name}  ({language})");
+                            let text = format!("{marker}{name}  ({tag})");
                             let row = ui.add_sized(
                                 egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
                                 egui::Button::selectable(is_shown, text),
@@ -930,15 +1255,35 @@ fn draw_item_list(
                     });
                     ui.horizontal(|ui| {
                         let response = ui.add(
-                            egui::TextEdit::singleline(&mut bulk_edit_form.language)
-                                .hint_text("language")
+                            egui::TextEdit::singleline(&mut bulk_edit_form.tag)
+                                .hint_text("tag")
                                 .desired_width(100.0),
                         );
                         suppress_click_jitter_selection(ui, &response);
-                        let can_set = !bulk_edit_form.language.trim().is_empty();
+                        let can_set = !bulk_edit_form.tag.trim().is_empty();
                         ui.add_enabled_ui(can_set, |ui| {
-                            if ui.button("Set language").clicked() {
-                                *bulk_set_language_requested = true;
+                            if ui.button("Set tag").clicked() {
+                                *bulk_set_tag_requested = true;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let key_response = ui.add(
+                            egui::TextEdit::singleline(&mut bulk_edit_form.property_key)
+                                .hint_text("property key")
+                                .desired_width(90.0),
+                        );
+                        suppress_click_jitter_selection(ui, &key_response);
+                        let value_response = ui.add(
+                            egui::TextEdit::singleline(&mut bulk_edit_form.property_value)
+                                .hint_text("value")
+                                .desired_width(80.0),
+                        );
+                        suppress_click_jitter_selection(ui, &value_response);
+                        let can_set = !bulk_edit_form.property_key.trim().is_empty();
+                        ui.add_enabled_ui(can_set, |ui| {
+                            if ui.button("Set property").clicked() {
+                                *bulk_set_property_requested = true;
                             }
                         });
                     });
@@ -955,146 +1300,154 @@ fn draw_item_list(
     (rect, item_submitted)
 }
 
-/// `language_counts` maps every distinct language currently in the item
+/// `tag_counts` maps every distinct tag currently in the item
 /// list to how many items have it, precomputed by the caller rather than
 /// derived from `&[Item]` here — `State::render` needs to hand out a
 /// mutable borrow of one specific item (for the Inspector's editor) in
 /// the same pass, which the borrow checker won't allow alongside a
 /// borrow of the whole item list.
 ///
-/// `language_name_drafts` holds one text-edit draft per language,
+/// `tag_name_drafts` holds one text-edit draft per tag,
 /// seeded from its current name the first time it's shown — persisted
 /// here (not frame-local) for the same reason every other draft in this
 /// module is, and because typing into one draft shouldn't be attributed
-/// to a *different* language if the set changes mid-edit. A rename
+/// to a *different* tag if the set changes mid-edit. A rename
 /// applies live, the instant the draft becomes a valid distinct name
 /// (reported via `rename_requested`, applied by `State::render`) — no
 /// separate commit step; the only thing that blocks it is the draft
-/// being empty or exactly matching some *other* existing language
-/// (which would silently merge two distinct language groups). Entries
-/// for languages no longer in `language_counts` are pruned on entry (see
-/// below), so a language's draft always starts fresh if it disappears
+/// being empty or exactly matching some *other* existing tag
+/// (which would silently merge two distinct tag groups). Entries
+/// for tags no longer in `tag_counts` are pruned on entry (see
+/// below), so a tag's draft always starts fresh if it disappears
 /// and later reappears under the same name.
+///
+/// Just the rows — no window, no header — since "Tag" is a section
+/// inside the "Properties" panel (see `draw_property_filters`), not its
+/// own floating window: every item has exactly one tag, the same
+/// way every item (that sets it at all) has exactly one value for a
+/// given property key, so treating it as one more section there — first,
+/// since it's the one every item actually has — is more consistent than
+/// carving it out on its own.
 #[allow(clippy::too_many_arguments)]
-fn draw_legend(
-    ctx: &egui::Context,
-    language_counts: &BTreeMap<String, usize>,
-    hidden_languages: &mut HashSet<String>,
-    language_name_drafts: &mut HashMap<String, String>,
+fn draw_tag_rows(
+    ui: &mut egui::Ui,
+    tag_counts: &BTreeMap<String, usize>,
+    hidden_tags: &mut HashSet<String>,
+    tag_name_drafts: &mut HashMap<String, String>,
     rename_requested: &mut Option<(String, String)>,
     custom_colors: &HashMap<String, [f32; 3]>,
     color_override_requested: &mut Option<(String, [f32; 3])>,
     color_reset_requested: &mut Option<String>,
-    top: f32,
-) -> Option<egui::Rect> {
-    if language_counts.is_empty() {
-        return None;
-    }
-
-    // Drops drafts for languages no longer in the current item list —
+) {
+    // Drops drafts for tags no longer in the current item list —
     // otherwise a stale, possibly never-committed draft (e.g. left over
-    // from an abandoned rename, or from a language that briefly vanished
+    // from an abandoned rename, or from a tag that briefly vanished
     // between edits) sits in the map and gets silently reattached, as
-    // this language's *new* draft text, if the same name ever reappears
+    // this tag's *new* draft text, if the same name ever reappears
     // — which could fire an unintended rename with text the user never
     // typed this time around. Cheap: bounded by the number of distinct
-    // languages, not the item count.
-    language_name_drafts.retain(|language, _| language_counts.contains_key(language));
+    // tags, not the item count.
+    tag_name_drafts.retain(|tag, _| tag_counts.contains_key(tag));
 
-    egui::Window::new("Languages")
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top))
-        .resizable(false)
-        .default_open(false)
-        .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new("Click the left square to toggle visibility")
-                    .small()
-                    .weak(),
-            );
-            ui.label(
-                egui::RichText::new("Click the color square to customize a language's color")
-                    .small()
-                    .weak(),
-            );
-            ui.label(
-                egui::RichText::new("Edit a name to relabel every item with it, live")
-                    .small()
-                    .weak(),
-            );
-            ui.separator();
+    ui.label(
+        egui::RichText::new("Click the left square to toggle visibility")
+            .small()
+            .weak(),
+    );
+    ui.label(
+        egui::RichText::new("Click the color square to customize a tag's color")
+            .small()
+            .weak(),
+    );
+    ui.label(
+        egui::RichText::new("Edit a name to relabel every item with it, live")
+            .small()
+            .weak(),
+    );
+    ui.separator();
 
-            for (language, count) in language_counts {
-                let mut hidden = hidden_languages.contains(language);
-                let effective_color = effective_language_color(language, custom_colors);
-                let has_custom_color = custom_colors.contains_key(language);
-                let draft = language_name_drafts
-                    .entry(language.clone())
-                    .or_insert_with(|| language.clone());
-
-                let (color_changed, color_reset) = draw_filter_row(
-                    ui,
-                    *count,
-                    &mut hidden,
-                    effective_color,
-                    has_custom_color,
-                    draft,
-                );
-
-                if hidden {
-                    hidden_languages.insert(language.clone());
-                } else {
-                    hidden_languages.remove(language);
-                }
-                if let Some(color) = color_changed {
-                    *color_override_requested = Some((language.clone(), color));
-                }
-                if color_reset {
-                    *color_reset_requested = Some(language.clone());
-                }
-
-                let new_name = draft.trim();
-                if !new_name.is_empty()
-                    && new_name != language
-                    && !language_counts.contains_key(new_name)
-                {
-                    *rename_requested = Some((language.clone(), new_name.to_owned()));
-                }
-            }
-        })
-        .map(|response| response.response.rect)
+    draw_categorical_rows(
+        ui,
+        tag_counts,
+        hidden_tags,
+        Some(custom_colors),
+        tag_color,
+        tag_name_drafts,
+        |tag, color| *color_override_requested = Some((tag, color)),
+        |tag| *color_reset_requested = Some(tag),
+        |old_name, new_name| *rename_requested = Some((old_name, new_name)),
+    );
 }
 
-/// Generalizes the "Languages" panel's show/hide + color + rename
+/// Generalizes the "Tags" panel's show/hide + color + rename
 /// pattern (see [`draw_filter_row`]) to every other free-form property
 /// items carry (`role`, `team`, `loc`, ...), not just the built-in
-/// `language` field — one collapsing section per property key actually
+/// `tag` field — one collapsing section per property key actually
 /// in use, each listing that key's own distinct values the same way
-/// Languages lists distinct languages. Colors picked here are purely a
-/// local visual aid for scanning this panel: unlike Languages' colors,
-/// they never touch the 3D view — nothing here decides what color a
-/// cube renders, only Language does that.
+/// Tags lists distinct tags. Colors picked here are purely a
+/// local visual aid for scanning this panel *unless* their key is also
+/// the "Color boxes by" selector's current choice (`color_by_property`),
+/// in which case they're exactly what colors the 3D view's cubes too —
+/// see `state::render`'s `color_by_colors` and
+/// `geometry::build_visible_instances`'s `color_by`. That selector
+/// defaults to Tag (`color_by_property` starts `None`), so the 3D
+/// view's coloring doesn't change until a user deliberately picks a
+/// different filter to color by.
 ///
-/// `property_value_drafts` mirrors `language_name_drafts` one level
+/// `property_value_drafts` mirrors `tag_name_drafts` one level
 /// deeper (keyed by property key, then by value) for the same reason:
 /// a rename applies live the instant a draft becomes a valid distinct
 /// value for that key, and stale drafts for a key or value that's
 /// disappeared are pruned on entry so they can't silently reattach to
 /// something unrelated that reuses the same text later.
+///
+/// A property in `numeric_property_buckets` (every value across items a
+/// plain number, e.g. `loc` — see `state::numeric_buckets_for`) renders
+/// differently from a categorical one: a handful of range buckets
+/// (`draw_bucket_row`) instead of one row per exact value, colored by a
+/// low-to-high gradient instead of an assignable per-value color, and no
+/// rename field — none of those make sense for a range the way they do
+/// for a category's exact value. Toggling a bucket doesn't touch
+/// `hidden_property_values` directly (see `bucket_hidden_requested`);
+/// `State::render` is what actually translates a hidden bucket into the
+/// exact values it currently covers.
 #[allow(clippy::too_many_arguments)]
 fn draw_property_filters(
     ctx: &egui::Context,
+    tag_counts: &BTreeMap<String, usize>,
+    hidden_tags: &mut HashSet<String>,
+    tag_name_drafts: &mut HashMap<String, String>,
+    tag_rename_requested: &mut Option<(String, String)>,
+    custom_colors: &HashMap<String, [f32; 3]>,
+    tag_color_override_requested: &mut Option<(String, [f32; 3])>,
+    tag_color_reset_requested: &mut Option<String>,
     property_value_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    numeric_property_buckets: &BTreeMap<String, Vec<NumericBucket>>,
+    hidden_numeric_buckets: &HashMap<String, HashSet<(u64, u64)>>,
+    bucket_hidden_requested: &mut Option<(String, (f64, f64), bool)>,
+    numeric_bucket_counts: &HashMap<String, usize>,
+    bucket_count_requested: &mut Option<(String, usize)>,
+    gradient_styles: &HashMap<String, GradientStyle>,
+    gradient_style_requested: &mut Option<(String, GradientStyle)>,
+    gradient_reset_requested: &mut Option<String>,
     hidden_property_values: &mut HashMap<String, HashSet<String>>,
     property_value_colors: &HashMap<String, HashMap<String, [f32; 3]>>,
+    color_by_property: &mut Option<String>,
+    size_by_property: &mut Option<String>,
+    group_by_property: &mut Option<String>,
     color_override_requested: &mut Option<(String, String, [f32; 3])>,
     color_reset_requested: &mut Option<(String, String)>,
     property_value_drafts: &mut HashMap<String, HashMap<String, String>>,
     rename_requested: &mut Option<(String, String, String)>,
+    property_key_drafts: &mut HashMap<String, String>,
+    key_rename_requested: &mut Option<(String, String)>,
     top: f32,
 ) -> Option<egui::Rect> {
-    if property_value_counts.is_empty() {
+    if tag_counts.is_empty() && property_value_counts.is_empty() {
         return None;
     }
+
+    property_key_drafts.retain(|key, _| property_value_counts.contains_key(key));
 
     property_value_drafts.retain(|key, drafts| {
         let Some(values) = property_value_counts.get(key) else {
@@ -1109,18 +1462,264 @@ fn draw_property_filters(
         .resizable(false)
         .default_open(false)
         .show(ctx, |ui| {
+            // Same fixed width as "Items" — see `RIGHT_STACK_PANEL_WIDTH`
+            // — so the two windows' left edges line up instead of each
+            // auto-sizing to its own widest row and drifting independently.
+            ui.set_min_width(RIGHT_STACK_PANEL_WIDTH);
+
             ui.label(
-                egui::RichText::new("Filter items by any property's value, same as Languages")
+                egui::RichText::new("Filter items by any field's value")
                     .small()
                     .weak(),
             );
             ui.separator();
+
+            // Which field's values color the 3D view's cubes this frame
+            // — Tag by default (`color_by_property == None`, the
+            // original always-by-tag behavior), or any other field
+            // in use, so a filter like `loc` can be *seen* as well as
+            // applied: low values one color, high values another (see
+            // `gradient_color`) for a numeric field, or that field's own
+            // per-value colors (just below, in each section's rows) for
+            // a categorical one.
+            ui.horizontal(|ui| {
+                ui.label("Color boxes by")
+                    .on_hover_text("Which field colors the 3D view's cubes");
+                egui::ComboBox::from_id_salt("color_by_property")
+                    .selected_text(color_by_property.as_deref().unwrap_or("Tag"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(color_by_property, None, "Tag");
+                        for key in property_value_counts.keys() {
+                            ui.selectable_value(color_by_property, Some(key.clone()), key.as_str());
+                        }
+                    });
+            });
+            // Numeric properties only — restricted to
+            // `numeric_property_buckets`'s keys, since a plain category
+            // has no "small vs. large" ordering to map to a cube's size
+            // the way it does to a color.
+            ui.horizontal(|ui| {
+                ui.label("Scale boxes by").on_hover_text(
+                    "Which numeric field sizes the 3D view's cubes, on top of the Cube size slider",
+                );
+                egui::ComboBox::from_id_salt("size_by_property")
+                    .selected_text(size_by_property.as_deref().unwrap_or("(uniform)"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(size_by_property, None, "(uniform)");
+                        for key in numeric_property_buckets.keys() {
+                            ui.selectable_value(size_by_property, Some(key.clone()), key.as_str());
+                        }
+                    });
+            });
+            // Any property, numeric or not — grouping only needs a
+            // partition, not an ordering, unlike "Scale boxes by".
+            ui.horizontal(|ui| {
+                ui.label("Group boxes by").on_hover_text(
+                    "Draws a wireframe box around each cluster of visible items sharing a value",
+                );
+                egui::ComboBox::from_id_salt("group_by_property")
+                    .selected_text(group_by_property.as_deref().unwrap_or("(none)"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(group_by_property, None, "(none)");
+                        for key in property_value_counts.keys() {
+                            ui.selectable_value(group_by_property, Some(key.clone()), key.as_str());
+                        }
+                    });
+            });
+            ui.separator();
+
+            if !tag_counts.is_empty() {
+                // First, and not folded into the loop below: every item
+                // has exactly one tag (it's a required field, not a
+                // free-form property — see `Item::tag`), so it's
+                // the one section guaranteed to be here, the same reason
+                // it led the old standalone "Tags" panel.
+                egui::CollapsingHeader::new("Tag")
+                    .id_salt("tag_filter")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        draw_tag_rows(
+                            ui,
+                            tag_counts,
+                            hidden_tags,
+                            tag_name_drafts,
+                            tag_rename_requested,
+                            custom_colors,
+                            tag_color_override_requested,
+                            tag_color_reset_requested,
+                        );
+                    });
+            }
 
             for (key, values) in property_value_counts {
                 egui::CollapsingHeader::new(key.as_str())
                     .id_salt(("property_filter", key))
                     .default_open(false)
                     .show(ui, |ui| {
+                        let draft = property_key_drafts
+                            .entry(key.clone())
+                            .or_insert_with(|| key.clone());
+                        ui.horizontal(|ui| {
+                            ui.label("Rename key to").on_hover_text(
+                                "Renames this property across every item, keeping each item's existing value",
+                            );
+                            let response =
+                                ui.add(egui::TextEdit::singleline(draft).desired_width(120.0));
+                            suppress_click_jitter_selection(ui, &response);
+                        });
+                        let new_key = draft.trim();
+                        if !new_key.is_empty()
+                            && new_key != key
+                            && new_key != "Tag"
+                            && !property_value_counts.contains_key(new_key)
+                        {
+                            *key_rename_requested = Some((key.clone(), new_key.to_owned()));
+                        }
+                        ui.separator();
+
+                        if let Some(buckets) = numeric_property_buckets.get(key) {
+                            let mut target_bucket_count = numeric_bucket_counts
+                                .get(key)
+                                .copied()
+                                .unwrap_or(DEFAULT_NUMERIC_BUCKET_COUNT);
+                            ui.horizontal(|ui| {
+                                ui.label("Buckets");
+                                // A `DragValue`, not a `Slider`: click-
+                                // dragging still works, but so does
+                                // clicking straight in and typing an
+                                // exact number — the same interaction
+                                // every other numeric field in this app
+                                // (position, cube size drafts) already
+                                // uses, and a `Slider`'s drag-only bar
+                                // doesn't offer.
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut target_bucket_count)
+                                            .range(NUMERIC_BUCKET_COUNT_RANGE)
+                                            .speed(0.1),
+                                    )
+                                    .changed()
+                                {
+                                    *bucket_count_requested =
+                                        Some((key.clone(), target_bucket_count));
+                                }
+                            });
+
+                            // The gradient's own customization — how
+                            // sharply it spreads between its two ends
+                            // (`GRADIENT_CONTRAST_RANGE`'s doc comment),
+                            // and which colors those ends actually are.
+                            // Read fresh each frame from `gradient_styles`
+                            // (falling back to `GradientStyle::default()`
+                            // — the original hardcoded blue-to-red, even
+                            // spread — for a property nobody's touched
+                            // yet) into a local copy the three widgets
+                            // below edit directly; any of them changing
+                            // is what gets sent back as one combined
+                            // request rather than three separate ones, so
+                            // `State::render` only ever sees a single,
+                            // already-complete style to apply.
+                            let style = gradient_styles.get(key).copied().unwrap_or_default();
+                            let mut edited_style = style;
+                            let mut style_changed = false;
+
+                            ui.horizontal(|ui| {
+                                ui.label("Contrast").on_hover_text(
+                                    "Below 1 pulls colors toward the middle; above 1 pushes them toward the extremes",
+                                );
+                                style_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut edited_style.contrast,
+                                        GRADIENT_CONTRAST_RANGE,
+                                    ))
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Low color")
+                                    .on_hover_text("Color for this property's lowest observed value");
+                                style_changed |=
+                                    egui::widgets::color_picker::color_edit_button_rgb(
+                                        ui,
+                                        &mut edited_style.low,
+                                    )
+                                    .changed();
+                                ui.label("High color")
+                                    .on_hover_text("Color for this property's highest observed value");
+                                style_changed |=
+                                    egui::widgets::color_picker::color_edit_button_rgb(
+                                        ui,
+                                        &mut edited_style.high,
+                                    )
+                                    .changed();
+                                if style != GradientStyle::default()
+                                    && ui
+                                        .small_button("⟲")
+                                        .on_hover_text("Reset to the default gradient")
+                                        .clicked()
+                                {
+                                    *gradient_reset_requested = Some(key.clone());
+                                }
+                            });
+                            if style_changed {
+                                *gradient_style_requested = Some((key.clone(), edited_style));
+                            }
+                            ui.separator();
+
+                            let hidden_bounds = hidden_numeric_buckets.get(key);
+                            // The observed range's true low/high — always
+                            // covered by the first/last surviving bucket
+                            // (each is guaranteed non-empty: they're the
+                            // ones containing the property's actual min
+                            // and max value — see `numeric_buckets_for`),
+                            // even after empty *middle* buckets have been
+                            // dropped. Positioning each bucket's color by
+                            // where its own range actually falls in
+                            // `[overall_low, overall_high]`, rather than
+                            // by its rank among only the buckets that
+                            // survived, is what makes this an actual
+                            // gradient: a dropped bucket in between two
+                            // sparse, far-apart survivors no longer
+                            // compresses their colors together as if
+                            // they were adjacent.
+                            let overall_low = buckets.first().map_or(0.0, |bucket| bucket.low);
+                            let overall_high = buckets.last().map_or(0.0, |bucket| bucket.high);
+                            let overall_span = overall_high - overall_low;
+                            for bucket in buckets {
+                                let bits = (bucket.low.to_bits(), bucket.high.to_bits());
+                                let mut hidden =
+                                    hidden_bounds.is_some_and(|bounds| bounds.contains(&bits));
+                                let label = format!(
+                                    "{} – {}",
+                                    format_range_bound(bucket.low),
+                                    format_range_bound(bucket.high)
+                                );
+                                let gradient_position = if overall_span <= 0.0 {
+                                    0.0
+                                } else {
+                                    let midpoint = f64::midpoint(bucket.low, bucket.high);
+                                    ((midpoint - overall_low) / overall_span) as f32
+                                };
+                                draw_bucket_row(
+                                    ui,
+                                    &label,
+                                    bucket.count,
+                                    &mut hidden,
+                                    gradient_color(
+                                        apply_contrast(gradient_position, edited_style.contrast),
+                                        edited_style.low,
+                                        edited_style.high,
+                                    ),
+                                );
+                                if hidden
+                                    != hidden_bounds.is_some_and(|bounds| bounds.contains(&bits))
+                                {
+                                    *bucket_hidden_requested =
+                                        Some((key.clone(), (bucket.low, bucket.high), hidden));
+                                }
+                            }
+                            return;
+                        }
+
                         let hidden_set = hidden_property_values.entry(key.clone()).or_default();
                         let colors = property_value_colors.get(key);
                         let drafts = property_value_drafts.entry(key.clone()).or_default();
@@ -1130,59 +1729,130 @@ fn draw_property_filters(
                             .max_height(180.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (value, count) in values {
-                                    let mut hidden = hidden_set.contains(value);
-                                    let custom_color =
-                                        colors.and_then(|colors| colors.get(value)).copied();
-                                    // Reuses the same deterministic
-                                    // hash-based color every unstyled
-                                    // language gets, just seeded by this
-                                    // property's value instead — a
-                                    // stable, distinct-looking default
-                                    // with no meaning beyond "a color to
-                                    // tell this value's rows apart at a
-                                    // glance".
-                                    let effective_color =
-                                        custom_color.unwrap_or_else(|| language_color(value));
-                                    let draft = drafts
-                                        .entry(value.clone())
-                                        .or_insert_with(|| value.clone());
-
-                                    let (color_changed, color_reset) = draw_filter_row(
-                                        ui,
-                                        *count,
-                                        &mut hidden,
-                                        effective_color,
-                                        custom_color.is_some(),
-                                        draft,
-                                    );
-
-                                    if hidden {
-                                        hidden_set.insert(value.clone());
-                                    } else {
-                                        hidden_set.remove(value);
-                                    }
-                                    if let Some(color) = color_changed {
+                                // Same deterministic hash-based default
+                                // color every unstyled tag gets
+                                // (`tag_color`), just seeded by this
+                                // property's value instead — a stable,
+                                // distinct-looking default with no
+                                // meaning beyond "a color to tell this
+                                // value's rows apart at a glance".
+                                draw_categorical_rows(
+                                    ui,
+                                    values,
+                                    hidden_set,
+                                    colors,
+                                    tag_color,
+                                    drafts,
+                                    |value, color| {
                                         *color_override_requested =
-                                            Some((key.clone(), value.clone(), color));
-                                    }
-                                    if color_reset {
-                                        *color_reset_requested = Some((key.clone(), value.clone()));
-                                    }
-
-                                    let new_value = draft.trim();
-                                    if !new_value.is_empty()
-                                        && new_value != value
-                                        && !values.contains_key(new_value)
-                                    {
-                                        *rename_requested = Some((
-                                            key.clone(),
-                                            value.clone(),
-                                            new_value.to_owned(),
-                                        ));
-                                    }
-                                }
+                                            Some((key.clone(), value, color));
+                                    },
+                                    |value| {
+                                        *color_reset_requested = Some((key.clone(), value));
+                                    },
+                                    |old_value, new_value| {
+                                        *rename_requested =
+                                            Some((key.clone(), old_value, new_value));
+                                    },
+                                );
                             });
+                    });
+            }
+        })
+        .map(|response| response.response.rect)
+}
+
+/// The "Stats" panel: read-only aggregate breakdowns — total item count,
+/// counts by tag and by region (the same tallies "Properties" and
+/// "Regions" already show per-row, gathered here in one place instead of
+/// having to open each panel and add them up by eye), and one line per
+/// property key (a numeric one's observed range and mean — see
+/// `state::numeric_average` — or a categorical one's distinct value
+/// count). Collapsed by default, chained below "Properties" in the right
+/// stack, since a full breakdown is reached for occasionally rather than
+/// kept an eye on constantly, same as "Properties" itself.
+#[allow(clippy::too_many_arguments)]
+fn draw_stats(
+    ctx: &egui::Context,
+    total_item_count: usize,
+    tag_counts: &BTreeMap<String, usize>,
+    region_counts: &RegionCounts,
+    property_value_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    numeric_property_buckets: &BTreeMap<String, Vec<NumericBucket>>,
+    numeric_averages: &BTreeMap<String, f64>,
+    top: f32,
+) -> Option<egui::Rect> {
+    egui::Window::new("Stats")
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top))
+        .resizable(false)
+        .default_open(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(RIGHT_STACK_PANEL_WIDTH);
+            ui.label(egui::RichText::new(format!("{total_item_count} item(s) total")).strong());
+
+            if !tag_counts.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("By tag").strong());
+                egui::Grid::new("stats_tag_grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (tag, count) in tag_counts {
+                            ui.label(tag.as_str());
+                            ui.label(format!("{count}"));
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new("By region").strong());
+            egui::Grid::new("stats_region_grid")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, count) in [
+                        ("North-East", region_counts.north_east),
+                        ("North-West", region_counts.north_west),
+                        ("South-East", region_counts.south_east),
+                        ("South-West", region_counts.south_west),
+                        ("Up", region_counts.up),
+                        ("Down", region_counts.down),
+                    ] {
+                        ui.label(label);
+                        ui.label(format!("{count}"));
+                        ui.end_row();
+                    }
+                });
+
+            if !property_value_counts.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("By property").strong());
+                egui::Grid::new("stats_property_grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (key, values) in property_value_counts {
+                            ui.label(key.as_str());
+                            if let Some(buckets) = numeric_property_buckets.get(key) {
+                                let low = buckets.first().map_or(0.0, |bucket| bucket.low);
+                                let high = buckets.last().map_or(0.0, |bucket| bucket.high);
+                                let range = format!(
+                                    "{} – {}",
+                                    format_range_bound(low),
+                                    format_range_bound(high)
+                                );
+                                let text = match numeric_averages.get(key) {
+                                    Some(average) => {
+                                        format!("{range}, avg {}", format_range_bound(*average))
+                                    }
+                                    None => range,
+                                };
+                                ui.label(text);
+                            } else {
+                                let distinct =
+                                    values.keys().filter(|value| !value.is_empty()).count();
+                                ui.label(format!("{distinct} distinct value(s)"));
+                            }
+                            ui.end_row();
+                        }
                     });
             }
         })
@@ -1208,10 +1878,10 @@ fn draw_add_item_fields(ui: &mut egui::Ui, form: &mut NewItemForm) -> bool {
             suppress_click_jitter_selection(ui, &name_response);
             ui.end_row();
 
-            ui.label("Language");
-            let language_response =
-                ui.add(egui::TextEdit::singleline(&mut form.language).desired_width(140.0));
-            suppress_click_jitter_selection(ui, &language_response);
+            ui.label("Tag");
+            let tag_response =
+                ui.add(egui::TextEdit::singleline(&mut form.tag).desired_width(140.0));
+            suppress_click_jitter_selection(ui, &tag_response);
             ui.end_row();
 
             ui.label("Position");
@@ -1223,7 +1893,7 @@ fn draw_add_item_fields(ui: &mut egui::Ui, form: &mut NewItemForm) -> bool {
             ui.end_row();
         });
 
-    let can_submit = !form.name.trim().is_empty() && !form.language.trim().is_empty();
+    let can_submit = !form.name.trim().is_empty() && !form.tag.trim().is_empty();
     ui.add_enabled_ui(can_submit, |ui| {
         if ui.button("Add Item").clicked() {
             submitted = true;
@@ -1231,7 +1901,7 @@ fn draw_add_item_fields(ui: &mut egui::Ui, form: &mut NewItemForm) -> bool {
     });
     if !can_submit {
         ui.label(
-            egui::RichText::new("Name and language are required")
+            egui::RichText::new("Name and tag are required")
                 .small()
                 .weak(),
         );
@@ -1240,12 +1910,33 @@ fn draw_add_item_fields(ui: &mut egui::Ui, form: &mut NewItemForm) -> bool {
     submitted
 }
 
-/// The "Settings" menu: connection details for a local Ollama server
-/// and a prompt describing a graph to generate from it. Returns its
-/// rect and whether "Generate 3D Graph" was clicked — this module has
-/// no access to the item list or a background thread to run the
+/// [`draw_settings`]'s return value: its own panel rect, then one bool
+/// per button it can report clicked, in the same order the panel draws
+/// them (generate, cancel generate, save, undo, redo, export, import,
+/// clear-all, suggest, cancel suggest, screenshot) — a named alias since
+/// the bare tuple otherwise trips `clippy::type_complexity`.
+type SettingsOutcome = (
+    Option<egui::Rect>,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+);
+
+/// The "Settings" menu: connection details for a local Ollama server, a
+/// prompt describing a graph to generate from it, and a property key to
+/// suggest values for on existing items. Returns its rect and whether
+/// "Generate 3D Graph"/"Suggest values" was clicked — this module has no
+/// access to the item list or a background thread to run either
 /// (blocking, network) request on, so `State::render` is what actually
-/// starts and later applies a generation.
+/// starts and later applies one.
 ///
 /// A plain `egui::Window`, left collapsible (unlike every other panel
 /// here) since nothing else needs to position itself relative to this
@@ -1258,8 +1949,13 @@ fn draw_settings(
     settings: &mut SettingsForm,
     status: &GenerationStatus,
     generation_in_progress: bool,
+    suggest_property_key: &mut String,
+    suggest_missing_count: Option<usize>,
+    suggestion_status: &GenerationStatus,
+    suggestion_in_progress: bool,
     save_available: bool,
     save_status: &SaveStatus,
+    save_in_progress: bool,
     undo_available: bool,
     redo_available: bool,
     undo_labels: &[String],
@@ -1268,33 +1964,53 @@ fn draw_settings(
     redo_to_requested: &mut Option<usize>,
     export_path_draft: &mut String,
     export_status: &SaveStatus,
+    export_in_progress: bool,
     import_path_draft: &mut String,
     import_status: &SaveStatus,
+    import_in_progress: bool,
+    screenshot_path_draft: &mut String,
+    screenshot_status: &SaveStatus,
+    dark_mode: &mut bool,
     total_item_count: usize,
-) -> (Option<egui::Rect>, bool, bool, bool, bool, bool, bool, bool) {
+) -> SettingsOutcome {
     let mut generate_clicked = false;
+    let mut generate_cancel_clicked = false;
     let mut save_clicked = false;
     let mut undo_clicked = false;
     let mut redo_clicked = false;
     let mut export_clicked = false;
     let mut import_clicked = false;
     let mut clear_all_clicked = false;
+    let mut suggest_clicked = false;
+    let mut suggest_cancel_clicked = false;
+    let mut screenshot_clicked = false;
 
     let rect = egui::Window::new("Settings")
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
         .resizable(false)
         .default_open(false)
         .show(ctx, |ui| {
+            ui.label(egui::RichText::new("Appearance").strong());
+            ui.checkbox(dark_mode, "Dark mode");
+            ui.label(
+                egui::RichText::new("Only the panels — the 3D view keeps its own fixed colors")
+                    .small()
+                    .weak(),
+            );
+            ui.separator();
+
             if save_available {
                 ui.label(egui::RichText::new("File").strong());
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        save_clicked = true;
-                    }
+                    ui.add_enabled_ui(!save_in_progress, |ui| {
+                        if ui.button(if save_in_progress { "Saving..." } else { "Save" }).clicked() {
+                            save_clicked = true;
+                        }
+                    });
                     ui.label(egui::RichText::new("Ctrl+S also saves").small().weak());
                 });
                 match save_status {
-                    SaveStatus::Idle => {}
+                    SaveStatus::Idle | SaveStatus::InProgress => {}
                     SaveStatus::Success(count) => {
                         ui.colored_label(
                             egui::Color32::from_rgb(120, 200, 120),
@@ -1356,22 +2072,28 @@ fn draw_settings(
             ui.separator();
 
             ui.label(egui::RichText::new("Export visible items").strong());
+            ui.label(
+                egui::RichText::new("A \".csv\" path exports CSV, anything else JSON")
+                    .small()
+                    .weak(),
+            );
             ui.horizontal(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(export_path_draft)
-                        .hint_text("export.json")
+                        .hint_text("export.json or export.csv")
                         .desired_width(140.0),
                 );
                 suppress_click_jitter_selection(ui, &response);
-                let can_export = !export_path_draft.trim().is_empty();
+                let can_export = !export_in_progress && !export_path_draft.trim().is_empty();
                 ui.add_enabled_ui(can_export, |ui| {
-                    if ui.button("Export").clicked() {
+                    let label = if export_in_progress { "Exporting..." } else { "Export" };
+                    if ui.button(label).clicked() {
                         export_clicked = true;
                     }
                 });
             });
             match export_status {
-                SaveStatus::Idle => {}
+                SaveStatus::Idle | SaveStatus::InProgress => {}
                 SaveStatus::Success(count) => {
                     ui.colored_label(
                         egui::Color32::from_rgb(120, 200, 120),
@@ -1386,30 +2108,72 @@ fn draw_settings(
 
             ui.label(egui::RichText::new("Import from...").strong());
             ui.label(
-                egui::RichText::new("Merges into the current map by id, doesn't replace it")
-                    .small()
-                    .weak(),
+                egui::RichText::new(
+                    "Merges into the current map by id, doesn't replace it — reads \".csv\" as CSV, anything else as JSON",
+                )
+                .small()
+                .weak(),
             );
             ui.horizontal(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(import_path_draft)
-                        .hint_text("items.json")
+                        .hint_text("items.json or items.csv")
                         .desired_width(140.0),
                 );
                 suppress_click_jitter_selection(ui, &response);
-                let can_import = !import_path_draft.trim().is_empty();
+                let can_import = !import_in_progress && !import_path_draft.trim().is_empty();
                 ui.add_enabled_ui(can_import, |ui| {
-                    if ui.button("Import").clicked() {
+                    let label = if import_in_progress { "Importing..." } else { "Import" };
+                    if ui.button(label).clicked() {
                         import_clicked = true;
                     }
                 });
             });
             match import_status {
-                SaveStatus::Idle => {}
+                SaveStatus::Idle | SaveStatus::InProgress => {}
                 SaveStatus::Success(count) => {
                     ui.colored_label(
                         egui::Color32::from_rgb(120, 200, 120),
                         format!("Imported {count} item(s)"),
+                    );
+                }
+                SaveStatus::Error(message) => {
+                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), message);
+                }
+            }
+            ui.separator();
+
+            ui.label(egui::RichText::new("Screenshot").strong());
+            ui.label(
+                egui::RichText::new("Saves the current 3D view, as currently framed/filtered")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(screenshot_path_draft)
+                        .hint_text("screenshot.png")
+                        .desired_width(140.0),
+                );
+                suppress_click_jitter_selection(ui, &response);
+                let can_save = !screenshot_path_draft.trim().is_empty();
+                ui.add_enabled_ui(can_save, |ui| {
+                    if ui.button("Save Screenshot").clicked() {
+                        screenshot_clicked = true;
+                    }
+                });
+            });
+            match screenshot_status {
+                // `capture_screenshot` stays synchronous (see its own doc
+                // comment for why), so this status never actually reaches
+                // `InProgress` — the arm's only here for exhaustiveness,
+                // since `SaveStatus` is shared with the now-backgrounded
+                // save/export/import above.
+                SaveStatus::Idle | SaveStatus::InProgress => {}
+                SaveStatus::Success(bytes) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 200, 120),
+                        format!("Saved screenshot ({bytes} bytes)"),
                     );
                 }
                 SaveStatus::Error(message) => {
@@ -1483,13 +2247,18 @@ fn draw_settings(
             match status {
                 GenerationStatus::Idle => {}
                 GenerationStatus::InProgress => {
-                    ui.label(
-                        egui::RichText::new(
-                            "Waiting on Ollama — this can take a while for larger models",
-                        )
-                        .small()
-                        .weak(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Waiting on Ollama — this can take a while for larger models",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            generate_cancel_clicked = true;
+                        }
+                    });
                 }
                 GenerationStatus::Error(message) => {
                     ui.colored_label(egui::Color32::from_rgb(235, 100, 100), message);
@@ -1501,19 +2270,262 @@ fn draw_settings(
                     );
                 }
             }
+            ui.separator();
+
+            ui.label(egui::RichText::new("Suggest a property with Ollama").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Guesses a value for whichever current items are missing it (uses the same server/model above)",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(suggest_property_key)
+                        .hint_text("property key, e.g. team")
+                        .desired_width(140.0),
+                );
+                suppress_click_jitter_selection(ui, &response);
+            });
+            if let Some(missing) = suggest_missing_count {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{missing} of {total_item_count} item(s) are missing it"
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+
+            let can_suggest = !suggestion_in_progress
+                && !settings.ollama_host.trim().is_empty()
+                && !settings.ollama_model.trim().is_empty()
+                && suggest_missing_count.is_some_and(|missing| missing > 0);
+            ui.add_enabled_ui(can_suggest, |ui| {
+                let label = if suggestion_in_progress {
+                    "Suggesting..."
+                } else {
+                    "Suggest values"
+                };
+                if ui.button(label).clicked() {
+                    suggest_clicked = true;
+                }
+            });
+
+            match suggestion_status {
+                GenerationStatus::Idle => {}
+                GenerationStatus::InProgress => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Waiting on Ollama — this can take a while for larger models",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            suggest_cancel_clicked = true;
+                        }
+                    });
+                }
+                GenerationStatus::Error(message) => {
+                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), message);
+                }
+                GenerationStatus::Success(count) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 200, 120),
+                        format!("Filled in {count} item(s)"),
+                    );
+                }
+            }
         })
         .map(|response| response.response.rect);
 
     (
         rect,
         generate_clicked,
+        generate_cancel_clicked,
         save_clicked,
         undo_clicked,
         redo_clicked,
         export_clicked,
         import_clicked,
         clear_all_clicked,
+        suggest_clicked,
+        suggest_cancel_clicked,
+        screenshot_clicked,
     )
+}
+
+/// Side length, in egui points, of the minimap's square canvas.
+const MINIMAP_SIZE: f32 = 160.0;
+
+/// A dot within this many points of the pointer counts as "clicked" —
+/// generous relative to the dot's own drawn radius so a slightly
+/// imprecise click still lands, the same reasoning `PICK_RADIUS` gives
+/// the 3D view's own picking.
+const MINIMAP_CLICK_RADIUS: f32 = 6.0;
+
+/// The "Minimap" panel: a fixed-size top-down (X/Z) canvas plotting every
+/// currently-visible item (same set as `draw_item_labels`/picking — see
+/// `geometry::item_is_visible`) as a dot in its tag color, the
+/// camera's own position and facing as a second marker, and a faint
+/// crosshair through the origin for orientation — for keeping a sense of
+/// where things are, and where the camera is looking from, in a large or
+/// dense map where the 3D orbit view alone can lose that context.
+/// World positions are mapped through `reach` (`State::compass_reach`,
+/// the same scale the compass rose itself uses) and clamped to the
+/// canvas edge rather than allowed to run off it, so an item or a
+/// zoomed-far-out camera pins to the border instead of just vanishing.
+/// Clicking a dot selects that item, the same gesture as clicking its
+/// cube in 3D or a row in "Items" — returned as the second element
+/// rather than applied here, since this module never touches `State`
+/// directly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_minimap(
+    ctx: &egui::Context,
+    items: &[Item],
+    filter: RegionFilter,
+    hidden_tags: &HashSet<String>,
+    hidden_property_values: &HashMap<String, HashSet<String>>,
+    search_query: &str,
+    custom_colors: &HashMap<String, [f32; 3]>,
+    reach: f32,
+    camera: &Camera,
+    selected_id: Option<&ItemId>,
+) -> (Option<egui::Rect>, Option<ItemId>) {
+    let mut clicked_id = None;
+
+    let rect = egui::Window::new("Minimap")
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            // Centered explicitly: left to the default top-down layout,
+            // the fixed-size canvas below stays left-aligned once the
+            // caption above widens the window past `MINIMAP_SIZE`,
+            // leaving it visibly off-center under its own label.
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Top-down — North up, East right")
+                        .small()
+                        .weak(),
+                );
+
+                let (response, painter) = ui
+                    .allocate_painter(egui::vec2(MINIMAP_SIZE, MINIMAP_SIZE), egui::Sense::click());
+                let canvas = response.rect;
+                let reach = reach.max(1.0);
+
+                // `z` flips (`+z`/North reads as "up" on screen, matching
+                // standard map convention) — screen `y` grows downward,
+                // world `z` grows "into" a top-down view's up direction.
+                // Both axes clamp to `[0, 1]` so a position beyond `reach`
+                // (or a camera zoomed out past it) pins to the canvas edge
+                // instead of projecting outside it.
+                let to_canvas = |x: f32, z: f32| -> egui::Pos2 {
+                    let u = ((x / reach) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let v = (1.0 - ((z / reach) * 0.5 + 0.5)).clamp(0.0, 1.0);
+                    egui::pos2(
+                        canvas.min.x + u * canvas.width(),
+                        canvas.min.y + v * canvas.height(),
+                    )
+                };
+
+                painter.rect_filled(canvas, 4.0, egui::Color32::from_rgb(18, 18, 22));
+                painter.rect_stroke(
+                    canvas,
+                    4.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                    egui::StrokeKind::Inside,
+                );
+
+                let center = canvas.center();
+                let crosshair = egui::Stroke::new(1.0, egui::Color32::from_gray(45));
+                painter.line_segment(
+                    [
+                        egui::pos2(canvas.min.x, center.y),
+                        egui::pos2(canvas.max.x, center.y),
+                    ],
+                    crosshair,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x, canvas.min.y),
+                        egui::pos2(center.x, canvas.max.y),
+                    ],
+                    crosshair,
+                );
+
+                let visible: Vec<&Item> = items
+                    .iter()
+                    .filter(|item| {
+                        item_is_visible(
+                            item,
+                            filter,
+                            hidden_tags,
+                            hidden_property_values,
+                            search_query,
+                        )
+                    })
+                    .collect();
+
+                const DOT_RADIUS: f32 = 2.5;
+                for item in &visible {
+                    let position = item.position();
+                    let point = to_canvas(position.x, position.z);
+                    if selected_id == Some(item.id()) {
+                        painter.circle_stroke(
+                            point,
+                            DOT_RADIUS + 2.5,
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        );
+                    }
+                    let color = effective_tag_color(item.tag(), custom_colors);
+                    painter.circle_filled(point, DOT_RADIUS, color32(color));
+                }
+
+                if response.clicked()
+                    && let Some(pointer) = response.interact_pointer_pos()
+                {
+                    let mut nearest: Option<(f32, &Item)> = None;
+                    for item in &visible {
+                        let position = item.position();
+                        let distance = pointer.distance(to_canvas(position.x, position.z));
+                        if distance <= MINIMAP_CLICK_RADIUS
+                            && nearest.is_none_or(|(best, _)| distance < best)
+                        {
+                            nearest = Some((distance, item));
+                        }
+                    }
+                    if let Some((_, item)) = nearest {
+                        clicked_id = Some(item.id().clone());
+                    }
+                }
+
+                let camera_position = camera.position();
+                let camera_point = to_canvas(camera_position.x, camera_position.z);
+                let facing = glam::Vec2::new(
+                    camera.target().x - camera_position.x,
+                    camera.target().z - camera_position.z,
+                )
+                .normalize_or_zero();
+                if facing != glam::Vec2::ZERO {
+                    let tip = egui::pos2(
+                        camera_point.x + facing.x * 10.0,
+                        camera_point.y - facing.y * 10.0,
+                    );
+                    painter.line_segment(
+                        [camera_point, tip],
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 220, 120)),
+                    );
+                }
+                painter.circle_filled(camera_point, 3.0, egui::Color32::from_rgb(255, 220, 120));
+            });
+        })
+        .map(|response| response.response.rect);
+
+    (rect, clicked_id)
 }
 
 /// The "Bookmarks" panel: save the current camera view under a name (up
@@ -1578,25 +2590,24 @@ fn draw_bookmarks(
         .map(|response| response.response.rect)
 }
 
-/// Read-only summary of one item: name, language, position, and any
+/// Read-only summary of one item: name, tag, position, and any
 /// properties it actually has a value for. Universal keys the item
 /// hasn't been given a value for are skipped here (unlike the editor,
 /// which shows all of them) so a mostly-empty shared schema doesn't
 /// clutter a plain "what is this" glance.
-fn draw_item_readonly(
-    ui: &mut egui::Ui,
-    item: &Item,
-    custom_colors: &HashMap<String, [f32; 3]>,
-    other_items: &[(ItemId, String)],
-) {
+fn draw_item_readonly(ui: &mut egui::Ui, item: &mut Item, other_items: &[(ItemId, String)]) {
     ui.heading(item.name());
 
     egui::Grid::new(("item_view", item.id().as_str())).show(ui, |ui| {
-        ui.label("Language");
-        ui.colored_label(
-            color32(effective_language_color(item.language(), custom_colors)),
-            item.language(),
-        );
+        ui.label("Tag");
+        // Editable inline, unlike the rest of this otherwise read-only
+        // summary (see `draw_inspector`'s doc comment on why the rest
+        // requires "Edit" first) — tag is the one field the
+        // "Tags" legend already lets you rename live with no
+        // edit-mode gate at all, so gating just *this* item's copy of it
+        // behind "Edit" would be the odd one out, not the safe default.
+        let tag_response = ui.add(egui::TextEdit::singleline(item.tag_mut()).desired_width(120.0));
+        suppress_click_jitter_selection(ui, &tag_response);
         ui.end_row();
 
         let p = item.position();
@@ -1612,8 +2623,7 @@ fn draw_item_readonly(
                     other_items
                         .iter()
                         .find(|(id, _)| id == link_id)
-                        .map(|(_, name)| name.as_str())
-                        .unwrap_or("(deleted item)")
+                        .map_or("(deleted item)", |(_, name)| name.as_str())
                 })
                 .collect();
             ui.label("Connections");
@@ -1632,7 +2642,7 @@ fn draw_item_readonly(
     });
 }
 
-/// A live editor for one item: name, language, position, and its
+/// A live editor for one item: name, tag, position, and its
 /// properties. `all_property_keys` is the set shared across *every*
 /// item (see `State::render`'s per-frame normalization pass) — property
 /// keys are a schema shared by the whole map, not private to one item,
@@ -1658,10 +2668,9 @@ fn draw_item_editor(
     suppress_click_jitter_selection(ui, &name_response);
 
     egui::Grid::new(("item_editor", item.id().as_str())).show(ui, |ui| {
-        ui.label("Language");
-        let language_response =
-            ui.add(egui::TextEdit::singleline(item.language_mut()).desired_width(120.0));
-        suppress_click_jitter_selection(ui, &language_response);
+        ui.label("Tag");
+        let tag_response = ui.add(egui::TextEdit::singleline(item.tag_mut()).desired_width(120.0));
+        suppress_click_jitter_selection(ui, &tag_response);
         ui.end_row();
 
         ui.label("Position");
@@ -1703,7 +2712,11 @@ fn draw_item_editor(
             ui.label(key.as_str());
             let response = ui.add(egui::TextEdit::singleline(value).desired_width(140.0));
             suppress_click_jitter_selection(ui, &response);
-            if ui.small_button("x").clicked() {
+            if ui
+                .small_button("x")
+                .on_hover_text("Remove this property from every item, not just this one")
+                .clicked()
+            {
                 *remove_key_globally = Some(key.clone());
             }
             ui.end_row();
@@ -1765,8 +2778,7 @@ fn draw_item_editor(
         let label = other_items
             .iter()
             .find(|(id, _)| id == link_id)
-            .map(|(_, name)| name.as_str())
-            .unwrap_or("(deleted item)");
+            .map_or("(deleted item)", |(_, name)| name.as_str());
         ui.horizontal(|ui| {
             ui.label(label);
             if ui.small_button("x").clicked() {
@@ -1827,10 +2839,11 @@ fn draw_inspector(
     delete_requested: &mut bool,
     duplicate_requested: &mut bool,
     focus_requested: &mut bool,
+    multi_focus_requested: &mut bool,
+    multi_select_clear_requested: &mut bool,
     remove_property_key: &mut Option<String>,
     new_property_form: &mut NewPropertyForm,
     all_property_keys: &BTreeSet<String>,
-    custom_colors: &HashMap<String, [f32; 3]>,
     other_items: &[(ItemId, String)],
     top: f32,
 ) -> Option<egui::Rect> {
@@ -1841,6 +2854,7 @@ fn draw_inspector(
             .show(ctx, |ui| {
                 ui.label("Click an item to inspect it.");
                 ui.label("Shift-click a second item to compare.");
+                ui.label("Ctrl+click three or more to compare all of them at once.");
                 ui.label(
                     egui::RichText::new("Ctrl+Z undoes any edit, including a delete")
                         .small()
@@ -1867,6 +2881,22 @@ fn draw_inspector(
                     }
                     if ui.button("Clear selection").clicked() {
                         *clear_selection = true;
+                    }
+                });
+            }
+            InspectorTarget::CompareMany(items) => {
+                draw_comparison_many(ui, &items);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    // Both act on the whole multi-selection (not
+                    // `selected_id`/`compare_id`, which this view doesn't
+                    // use at all) — the same "Focus"/"Clear" pair the
+                    // "Items" panel's own bulk-selection section offers.
+                    if ui.button("Focus").clicked() {
+                        *multi_focus_requested = true;
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        *multi_select_clear_requested = true;
                     }
                 });
             }
@@ -1903,7 +2933,7 @@ fn draw_inspector(
                 });
             }
             InspectorTarget::Edit(item) => {
-                draw_item_readonly(ui, item, custom_colors, other_items);
+                draw_item_readonly(ui, item, other_items);
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Edit").clicked() {
@@ -1960,10 +2990,10 @@ fn draw_comparison(ui: &mut egui::Ui, a: &Item, b: &Item) {
             ui.label(b.name());
             ui.end_row();
 
-            let language_differs = a.language() != b.language();
-            ui.label("Language");
-            row_value(ui, Some(a.language()), language_differs);
-            row_value(ui, Some(b.language()), language_differs);
+            let tag_differs = a.tag() != b.tag();
+            ui.label("Tag");
+            row_value(ui, Some(a.tag()), tag_differs);
+            row_value(ui, Some(b.tag()), tag_differs);
             ui.end_row();
 
             for key in keys {
@@ -1986,6 +3016,81 @@ fn row_value(ui: &mut egui::Ui, value: Option<&str>, differs: bool) {
     } else {
         ui.label(text);
     }
+}
+
+/// Sanity cap on how many items [`InspectorTarget::CompareMany`] puts
+/// side by side — beyond this the table would run wider than any
+/// reasonable panel width usefully shows at once. Narrowing the
+/// multi-selection is the intended way to get under this, same
+/// rationale as `MAX_ITEM_LIST_ROWS`/`MAX_ITEM_LABELS` elsewhere in this
+/// module.
+const MAX_COMPARE_ITEMS: usize = 6;
+
+/// The read-only table behind [`InspectorTarget::CompareMany`]: one
+/// column per item (capped at [`MAX_COMPARE_ITEMS`]), one row per field
+/// (Tag, then every property key any shown item has a value for) —
+/// the same "highlight a row's cells if they don't all agree" idea
+/// [`draw_comparison`]'s pair view uses, generalized from "differs
+/// between the two" to "not all identical across every shown item". No
+/// "Distance" line here (unlike the pair view) — a single scalar
+/// distance doesn't generalize past two points the way a per-field diff
+/// does.
+fn draw_comparison_many(ui: &mut egui::Ui, items: &[&Item]) {
+    let Some(&first) = items.first() else {
+        return;
+    };
+    let shown = &items[..items.len().min(MAX_COMPARE_ITEMS)];
+
+    if items.len() > MAX_COMPARE_ITEMS {
+        ui.label(
+            egui::RichText::new(format!(
+                "Showing the first {MAX_COMPARE_ITEMS} of {} selected — narrow the \
+                selection to compare the rest",
+                items.len()
+            ))
+            .small()
+            .weak(),
+        );
+    }
+
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for item in shown {
+        keys.extend(item.properties().keys().map(String::as_str));
+    }
+
+    egui::ScrollArea::horizontal()
+        .id_salt("compare_many_scroll")
+        .show(ui, |ui| {
+            egui::Grid::new("compare_many_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("");
+                    for item in shown {
+                        ui.strong(item.name());
+                    }
+                    ui.end_row();
+
+                    let tags_differ = shown.iter().any(|item| item.tag() != first.tag());
+                    ui.label("Tag");
+                    for item in shown {
+                        row_value(ui, Some(item.tag()), tags_differ);
+                    }
+                    ui.end_row();
+
+                    for key in &keys {
+                        let first_value = first.properties().get(*key).map(String::as_str);
+                        let differs = shown.iter().any(|item| {
+                            item.properties().get(*key).map(String::as_str) != first_value
+                        });
+
+                        ui.label(*key);
+                        for item in shown {
+                            row_value(ui, item.properties().get(*key).map(String::as_str), differs);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 /// Projects `world` to *logical* (not physical-pixel) screen
@@ -2077,7 +3182,7 @@ pub(super) fn draw_item_labels(
     ctx: &egui::Context,
     items: &[Item],
     filter: RegionFilter,
-    hidden_languages: &HashSet<String>,
+    hidden_tags: &HashSet<String>,
     hidden_property_values: &HashMap<String, HashSet<String>>,
     search_query: &str,
     show: bool,
@@ -2098,7 +3203,7 @@ pub(super) fn draw_item_labels(
             item_is_visible(
                 item,
                 filter,
-                hidden_languages,
+                hidden_tags,
                 hidden_property_values,
                 search_query,
             )
@@ -2223,7 +3328,20 @@ mod tests {
     #[test]
     fn color32_clamps_out_of_unit_range_components() {
         let clamped = color32([1.5, -0.5, 0.5]);
-        assert_eq!(clamped, egui::Color32::from_rgb(255, 0, 127));
+        let expected: egui::Color32 = egui::Rgba::from_rgb(1.0, 0.0, 0.5).into();
+        assert_eq!(clamped, expected);
+    }
+
+    #[test]
+    fn color32_matches_eguis_own_linear_to_srgb_conversion() {
+        // The whole point of `color32` is to agree with whatever
+        // `color_edit_button_rgb` (and anything else built on
+        // `egui::Rgba`) shows for the same value — verified directly
+        // against that conversion rather than a hard-coded byte value,
+        // so this doesn't quietly drift from egui's own behavior again.
+        let rgb = [0.2_f32, 0.6, 0.9];
+        let expected: egui::Color32 = egui::Rgba::from_rgb(rgb[0], rgb[1], rgb[2]).into();
+        assert_eq!(color32(rgb), expected);
     }
 
     #[test]

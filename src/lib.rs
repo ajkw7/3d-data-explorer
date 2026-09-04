@@ -1,4 +1,4 @@
-//! `vxl` renders items — each with a name, a programming language, a
+//! `dcv` renders items — each with a name, a short tag, a
 //! world position, and free-form properties — as a colored 3D voxel-ish
 //! map with an actual 3D compass rose, using `wgpu` for GPU rendering
 //! and `winit` for windowing. The camera and window-loop plumbing are
@@ -7,9 +7,9 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use vxl::{Item, ItemMap, Position, RenderConfig, renderer};
+//! use dcv::{Item, ItemMap, Position, RenderConfig, renderer};
 //!
-//! fn main() -> Result<(), vxl::RendererError> {
+//! fn main() -> Result<(), dcv::RendererError> {
 //!     let mut map = ItemMap::new();
 //!     map.push(Item::new("scanner", "net_scanner", "Rust", Position::new(3.0, 1.0, 2.0)));
 //!     map.push(Item::new("api", "ingest-api", "Python", Position::new(-4.0, -1.0, 5.0)));
@@ -28,7 +28,7 @@
 //! - [`model::ItemMap`] is the data: a sparse, id-deduplicated set of
 //!   [`model::Item`]s, persisted via [`model::ItemMap::save_to_file`] /
 //!   [`model::ItemMap::load_from_file`] (JSON). Besides its own name/
-//!   language/position/properties, an item can also hold
+//!   tag/position/properties, an item can also hold
 //!   [`model::Item::links`] — ids of other items it's connected to,
 //!   drawn as a line between the two cubes (the "Item connections"
 //!   feature, edited from the Inspector — see [`renderer::run`] below).
@@ -40,22 +40,22 @@
 //!   panels) display names for those 6 regions and the compass rose's 6
 //!   directions — [`renderer::RenderConfig`] just supplies their
 //!   starting values.
-//! - [`model::language_color`] gives every distinct language string a
+//! - [`model::tag_color`] gives every distinct tag string a
 //!   stable, distinct color, used for both the rendered cubes and the
-//!   on-screen legend — overridable per session via the "Languages"
+//!   on-screen legend — overridable per session via the "Tags"
 //!   panel's color picker. A "Properties" panel generalizes that same
 //!   show/hide-by-value idea to every other free-form property items
 //!   carry (`role`, `team`, `loc`, ...), one collapsing section per
-//!   property key in use — its swatch colors reuse `language_color` as
+//!   property key in use — its swatch colors reuse `tag_color` as
 //!   a stable-looking default too, but stay purely local to that panel
 //!   (nothing about it changes what color a cube renders — only
-//!   `language` does that).
+//!   `tag` does that).
 //! - [`renderer::run`] opens a window and renders an [`model::ItemMap`]
 //!   until closed, auto-framing the camera to the data on load, then
 //!   returns the final items (including any live edits) to the caller.
 //!   Every floating panel is collapsible, one consistent "▼"/"▶"
 //!   convention throughout (egui remembers each one's state for the
-//!   session); the less-frequently-reached-for ones ("Languages",
+//!   session); the less-frequently-reached-for ones ("Tags",
 //!   "Properties", "Settings", "Bookmarks") start collapsed so the
 //!   initial view isn't wall-to-wall panels, and "Axis Labels" starts
 //!   hidden entirely (a checkbox in "Regions" brings it back) since
@@ -63,8 +63,8 @@
 //!   directions is rarer still. An "Add item" section nested inside
 //!   "Items" (collapsed by default, but always present even with zero
 //!   items showing, so there's always a way to add the first one) can
-//!   add more at runtime; a "Search" panel filters by name, language, or
-//!   property text, on top of the "Languages" panel's per-language
+//!   add more at runtime; a "Search" panel filters by name, tag, or
+//!   property text, on top of the "Tags" panel's per-tag
 //!   show/hide and the "Properties" panel's same idea generalized to
 //!   any other property's values (`role`, `team`, `loc`, ...) — an item
 //!   has to pass every one of these to be drawn/pickable/labeled, and
@@ -76,7 +76,7 @@
 //!   (also done automatically whenever the region filter change hides
 //!   something that was visible a moment ago, so filtering down to — or
 //!   hiding — a region eases the camera into it; *unhiding* one back, a
-//!   language or property-value visibility toggle, and typing in Search
+//!   tag or property-value visibility toggle, and typing in Search
 //!   deliberately don't trigger this, since none of them are navigating
 //!   to a new view, just decluttering or growing the current one); `F11`
 //!   toggles borderless fullscreen; `H` toggles a "Help" panel listing
@@ -112,7 +112,7 @@
 //!   action, a "Focus" button that frames the camera on the whole
 //!   multi-selection at once, or the "Items" panel's own bulk-edit
 //!   section ("Move" everything selected by a position offset, or "Set
-//!   language" on all of it at once). `Tab`/`Shift+Tab` cycles the
+//!   tag" on all of it at once). `Tab`/`Shift+Tab` cycles the
 //!   (single-item) selection through the currently-visible items
 //!   without clicking; `Delete`/`Backspace` deletes it; `Escape` clears
 //!   it. A double-click (or the Inspector's "Focus" button) tightly
@@ -151,6 +151,12 @@
 //!   same generated batch, that one connects to — resolved to real
 //!   [`model::ItemId`]s once ids are assigned; an unresolvable name
 //!   (invented or misspelled) is dropped rather than failing the item.
+//!   The same "Settings" panel can also ask Ollama to guess a value for
+//!   one existing property on whichever current items are missing it
+//!   (e.g. filling in `team`), via [`ollama::suggest_property`] /
+//!   [`ollama::parse_property_suggestions`] — a suggestion is matched
+//!   back to a real item by name, the same tolerant resolution
+//!   `GeneratedItem::links` already gets.
 //! - Errors are centralized in [`error`]: [`RendererError`] for
 //!   windowing/GPU failures, [`ItemMapError`] for save/load failures.
 //!
@@ -164,7 +170,7 @@ pub mod renderer;
 pub use error::{ItemMapError, RendererError};
 pub use model::{
     AxisLabels, BoundingBox, Item, ItemId, ItemMap, Position, Quadrant, RegionFilter, RegionLabels,
-    Vertical, bounding_box_of, language_color, quadrant_of, vertical_of,
+    Vertical, bounding_box_of, quadrant_of, tag_color, vertical_of,
 };
-pub use ollama::{GeneratedItem, OllamaError};
+pub use ollama::{GeneratedItem, ItemContext, OllamaError, PropertySuggestion};
 pub use renderer::{Antialiasing, RenderConfig};

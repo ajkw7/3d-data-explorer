@@ -19,6 +19,22 @@ pub enum ItemMapError {
     #[error("failed to deserialize the item map: {0}")]
     Decode(serde_json::Error),
 
+    /// The item map couldn't be encoded as CSV — see
+    /// [`ItemMap::save_to_csv_file`](crate::model::ItemMap::save_to_csv_file).
+    #[error("failed to encode the item map as CSV: {0}")]
+    EncodeCsv(csv::Error),
+
+    /// The on-disk data isn't a valid CSV item map — see
+    /// [`ItemMap::load_from_csv_file`](crate::model::ItemMap::load_from_csv_file).
+    #[error("failed to decode the item map from CSV: {0}")]
+    DecodeCsv(csv::Error),
+
+    /// A CSV file was missing a column
+    /// [`ItemMap::load_from_csv_file`](crate::model::ItemMap::load_from_csv_file)
+    /// can't proceed without.
+    #[error("CSV file is missing a required \"{0}\" column")]
+    CsvMissingColumn(&'static str),
+
     /// The file exceeded the sanity size cap, so it wasn't parsed.
     #[error("item map file too large ({0} bytes)")]
     TooLarge(u64),
@@ -64,4 +80,9 @@ pub enum RendererError {
     /// The acquired surface texture failed validation and was discarded.
     #[error("surface texture validation failed")]
     SurfaceValidationFailed,
+
+    /// Reading the just-rendered frame back off the GPU, or encoding it
+    /// as a PNG, failed — "Save Screenshot" in the "Settings" panel.
+    #[error("screenshot failed: {0}")]
+    Screenshot(String),
 }
