@@ -1,24 +1,21 @@
-//! GPU state: device, surface, buffers, and the per-frame render loop.
-//! Adapted from `net_rf_mapper`'s `State` — GPU setup, resize, and the
-//! orbit/free-fly camera passthroughs are structurally the same; the
-//! single voxel instance buffer is replaced with an item instance
-//! buffer (filtered by region/tag) plus two line buffers (a static
-//! compass rose, a dynamic selection-highlight wireframe), and mouse
-//! picking + an interactive egui overlay are added.
+//! Application state: the item data, every filter/selection/draft the
+//! panels edit, the camera, and the derived data (counts, buckets,
+//! colors) plus scene geometry the view and the GPU draw from.
+//! Adapted from `net_rf_mapper`'s `State` — the orbit/free-fly camera
+//! passthroughs are structurally the same; GPU resources now live in
+//! the `scene` module, owned by the `iced` renderer, and every change goes
+//! through `State::begin_change`/`State::finish_change`, which
+//! rebuild what's derived and record the undo history.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
-use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use wgpu::util::DeviceExt;
-use winit::{dpi::PhysicalSize, event::WindowEvent, window::Window};
+use iced::widget::text_editor;
+use iced::{Task, window};
 
-use crate::error::{ItemMapError, RendererError};
 use crate::model::{
     AxisLabels, Item, ItemId, ItemMap, Position, Quadrant, RegionFilter, RegionLabels, Vertical,
     bounding_box_of, quadrant_of, tag_color, vertical_of,
@@ -29,12 +26,13 @@ use super::{
     camera::{AspectRatio, Camera},
     config::RenderConfig,
     geometry::{
-        CUBE_INDICES, CUBE_VERTICES, DEFAULT_GRADIENT_HIGH, DEFAULT_GRADIENT_LOW, LineVertex,
-        MAX_SIZE_SCALE, MIN_SIZE_SCALE, Vertex, apply_contrast, build_compass_lines,
-        build_connection_lines, build_group_boxes, build_visible_instances, cube_wireframe,
-        gradient_color, item_is_visible,
+        DEFAULT_GRADIENT_HIGH, DEFAULT_GRADIENT_LOW, LineVertex, MAX_SIZE_SCALE, MIN_SIZE_SCALE,
+        apply_contrast, build_compass_lines, build_connection_lines, build_ground_grid_lines,
+        build_group_boxes_with_padding, build_visible_instances, cube_wireframe,
+        effective_tag_color, gradient_color, item_is_visible,
     },
-    pipeline::{self, DepthTexture, MsaaTarget},
+    message::Message,
+    scene::{SceneGeometry, Versioned},
     ui,
 };
 
@@ -63,184 +61,6 @@ const FOCUS_DISTANCE: f32 = 3.0;
 /// exact same bounds instead of duplicating them.
 pub(super) const MIN_CUBE_SCALE: f32 = 0.2;
 pub(super) const MAX_CUBE_SCALE: f32 = 3.0;
-
-fn create_buffer<T: Pod + Zeroable>(
-    device: &wgpu::Device,
-    data: &[T],
-    label: &str,
-    usage: wgpu::BufferUsages,
-) -> (wgpu::Buffer, usize) {
-    let dummy = T::zeroed();
-    let contents: &[T] = if data.is_empty() {
-        std::slice::from_ref(&dummy)
-    } else {
-        data
-    };
-
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(contents),
-        usage,
-    });
-
-    (buffer, contents.len())
-}
-
-/// Re-uploads `data` into `*buffer`, reusing it via `write_buffer` when
-/// already big enough, reallocating only when `data` has grown past
-/// `*capacity`.
-fn upload<T: Pod + Zeroable>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &mut wgpu::Buffer,
-    capacity: &mut usize,
-    data: &[T],
-    label: &str,
-) {
-    if data.len() <= *capacity {
-        if !data.is_empty() {
-            queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
-        }
-    } else {
-        let (new_buffer, new_capacity) = create_buffer(
-            device,
-            data,
-            label,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-        *buffer = new_buffer;
-        *capacity = new_capacity;
-    }
-}
-
-/// Picks a present mode by preference rather than trusting the driver's
-/// enumeration order, which carries no "best first" guarantee.
-fn select_present_mode(supported: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {
-    const PREFERENCE: [wgpu::PresentMode; 4] = [
-        wgpu::PresentMode::Fifo,
-        wgpu::PresentMode::FifoRelaxed,
-        wgpu::PresentMode::Mailbox,
-        wgpu::PresentMode::Immediate,
-    ];
-
-    PREFERENCE
-        .into_iter()
-        .find(|mode| supported.contains(mode))
-        .or_else(|| supported.first().copied())
-}
-
-fn gpu_step<T>(
-    result: anyhow::Result<T>,
-    variant: impl FnOnce(String) -> RendererError,
-) -> Result<T, RendererError> {
-    result.map_err(|err| variant(format!("{err:#}")))
-}
-
-async fn create_gpu(
-    window: &Arc<Window>,
-) -> Result<
-    (
-        wgpu::Surface<'static>,
-        wgpu::Adapter,
-        wgpu::Device,
-        wgpu::Queue,
-    ),
-    RendererError,
-> {
-    let instance = wgpu::Instance::default();
-
-    let surface = gpu_step(
-        instance
-            .create_surface(window.clone())
-            .context("failed to create surface for window"),
-        RendererError::SurfaceCreation,
-    )?;
-
-    let adapter = gpu_step(
-        instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("no compatible GPU adapter found"),
-        RendererError::AdapterNotFound,
-    )?;
-
-    let (device, queue) = gpu_step(
-        adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("dcv Device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await
-            .context("failed to acquire GPU device"),
-        RendererError::DeviceRequestFailed,
-    )?;
-
-    Ok((surface, adapter, device, queue))
-}
-
-fn configure_surface(
-    surface: &wgpu::Surface<'_>,
-    adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
-    size: PhysicalSize<u32>,
-) -> Result<wgpu::SurfaceConfiguration, RendererError> {
-    let caps = surface.get_capabilities(adapter);
-
-    let format = *gpu_step(
-        caps.formats
-            .first()
-            .context("surface reported no supported texture formats"),
-        RendererError::SurfaceCapabilitiesUnavailable,
-    )?;
-
-    let present_mode = gpu_step(
-        select_present_mode(&caps.present_modes)
-            .context("surface reported no supported present modes"),
-        RendererError::SurfaceCapabilitiesUnavailable,
-    )?;
-
-    let alpha_mode = *gpu_step(
-        caps.alpha_modes
-            .first()
-            .context("surface reported no supported alpha modes"),
-        RendererError::SurfaceCapabilitiesUnavailable,
-    )?;
-
-    // `COPY_SRC` in addition to the required `RENDER_ATTACHMENT`, only
-    // when the surface actually supports it — lets `State::
-    // save_screenshot` copy the just-rendered frame straight off the
-    // swapchain texture instead of re-rendering to an offscreen one.
-    // Not universally guaranteed across backends, so `save_screenshot`
-    // checks `self.config.usage` itself and reports a clear error rather
-    // than assuming this succeeded.
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-    if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
-        usage |= wgpu::TextureUsages::COPY_SRC;
-    }
-
-    let config = wgpu::SurfaceConfiguration {
-        usage,
-        format,
-        width: size.width.max(1),
-        height: size.height.max(1),
-        present_mode,
-        alpha_mode,
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-        color_space: wgpu::SurfaceColorSpace::Srgb,
-    };
-
-    surface.configure(device, &config);
-
-    Ok(config)
-}
 
 /// Builds an id of the form `"{prefix}-{n}"`, trying successive ordinals
 /// starting at `*next_ordinal` (and leaving it one past whichever is
@@ -544,87 +364,197 @@ fn compass_reach_for(items: &[Item]) -> f32 {
         .unwrap_or(DEFAULT_COMPASS_REACH)
 }
 
-fn frame_camera(config: &wgpu::SurfaceConfiguration, items: &[Item]) -> Camera {
-    let aspect = AspectRatio::new(config.width as f32, config.height as f32);
+fn frame_camera(viewport: (f32, f32), items: &[Item]) -> Camera {
+    let aspect = AspectRatio::new(viewport.0, viewport.1);
     match bounding_box_of(items.iter().map(Item::position)) {
         Some(bbox) => Camera::framing(aspect, bbox),
         None => Camera::new(aspect),
     }
 }
 
-fn create_camera_binding(
-    device: &wgpu::Device,
-    camera: &Camera,
-) -> (wgpu::Buffer, wgpu::BindGroupLayout, wgpu::BindGroup) {
-    let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Camera Buffer"),
-        contents: bytemuck::bytes_of(&camera.uniform()),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+/// Runs `f` on its own thread and resolves once it finishes — for the
+/// blocking work (Ollama's HTTP requests, file I/O) behind the "Settings"
+/// panel's buttons, so none of it stalls the UI thread. Resolves to `None`
+/// if the thread panicked before producing a value.
+fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Option<T>> + Send + 'static {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
     });
-
-    let camera_layout = pipeline::create_camera_layout(device);
-
-    let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Camera Bind Group"),
-        layout: &camera_layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: camera_buffer.as_entire_binding(),
-        }],
-    });
-
-    (camera_buffer, camera_layout, camera_bind_group)
+    async move { rx.await.ok() }
 }
 
-fn create_geometry_buffers(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer) {
-    // `COPY_DST` (not just `VERTEX`): the "Cube size" slider rewrites
-    // this buffer's contents in place (see `render`'s handling of a
-    // changed `cube_scale`) rather than needing a whole new buffer for
-    // every size the user drags to.
-    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Item Vertex Buffer"),
-        contents: bytemuck::cast_slice(&CUBE_VERTICES),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-    });
+/// Owns the item data and every piece of interactive state (filters,
+/// selection, drafts, background-job status) that drives what's drawn.
+///
+/// Field docs live with the panels that edit them (see `ui.rs`); the
+/// non-obvious invariants are noted here.
+pub struct State {
+    pub(super) camera: Camera,
+    /// The 3D viewport's logical size — picking, panning, box-select and
+    /// label projection all work in this one coordinate space.
+    pub(super) viewport: (f32, f32),
+    pub(super) compass_reach: f32,
+    pub(super) dark_clear_color: wgpu::Color,
+    pub(super) sample_count: u32,
+    /// Buffers for the GPU, rebuilt by [`State::refresh`] (and, for just
+    /// the highlight wireframes, by [`State::update_hover`]).
+    pub(super) geometry: SceneGeometry,
+    /// Aggregates the panels read — see [`Derived`].
+    pub(super) derived: Derived,
 
-    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Item Index Buffer"),
-        contents: bytemuck::cast_slice(&CUBE_INDICES),
-        usage: wgpu::BufferUsages::INDEX,
-    });
+    pub(super) items: Vec<Item>,
+    pub(super) filter: RegionFilter,
+    pub(super) hidden_tags: HashSet<String>,
+    /// Live search text — an item must match it (see
+    /// `geometry::item_matches_search`), as well as every other filter,
+    /// to be drawn, pickable, or labeled.
+    pub(super) search_query: String,
+    /// Per-tag color overrides. Sticky like `hidden_tags`: not pruned
+    /// when a tag temporarily has no items.
+    pub(super) custom_colors: HashMap<String, [f32; 3]>,
+    /// Hidden values, keyed by property key — an item is hidden if *any*
+    /// of its values is hidden under its own key.
+    pub(super) hidden_property_values: HashMap<String, HashSet<String>>,
+    pub(super) property_value_colors: HashMap<String, HashMap<String, [f32; 3]>>,
+    /// "Color boxes by" — `None` colors cubes by tag.
+    pub(super) color_by_property: Option<String>,
+    /// "Scale boxes by" — numeric properties only.
+    pub(super) size_by_property: Option<String>,
+    /// "Group boxes by" — any property.
+    pub(super) group_by_property: Option<String>,
+    pub(super) property_value_drafts: HashMap<String, HashMap<String, String>>,
+    pub(super) property_key_drafts: HashMap<String, String>,
+    /// Hidden numeric buckets, identified by the bit patterns of their
+    /// own `(low, high)` bounds rather than their index: buckets are
+    /// recomputed from the data on every refresh, so an index would
+    /// silently point at a different range as soon as the data or the
+    /// bucket count changed. [`State::refresh`] expands these into
+    /// `hidden_property_values`, so nothing downstream needs to know
+    /// buckets exist.
+    pub(super) hidden_numeric_buckets: HashMap<String, HashSet<(u64, u64)>>,
+    pub(super) numeric_bucket_counts: HashMap<String, usize>,
+    pub(super) gradient_styles: HashMap<String, GradientStyle>,
+    pub(super) show_item_labels: bool,
+    pub(super) show_compass: bool,
+    pub(super) show_connections: bool,
+    /// Item cube size multiplier — the "Cube size" slider. [`PICK_RADIUS`]
+    /// and `HIGHLIGHT_HALF_EXTENT` scale with it so picking and outlines
+    /// keep matching the rendered cubes.
+    pub(super) cube_scale: f32,
+    pub(super) show_help: bool,
+    /// Panel theme only; the viewport's clear color follows it too.
+    pub(super) dark_mode: bool,
+    pub(super) tag_name_drafts: HashMap<String, String>,
+    pub(super) selected_id: Option<ItemId>,
+    pub(super) compare_id: Option<ItemId>,
+    pub(super) hovered_id: Option<ItemId>,
+    cached_size_by_scales: Option<(String, HashMap<String, f32>)>,
+    pub(super) free_fly_hud: Option<f32>,
+    saved_items_snapshot: Option<Vec<Item>>,
+    pub(super) window_base_title: String,
+    /// The bulk-edit selection (Ctrl+click, Ctrl+drag) — separate from
+    /// `selected_id`/`compare_id`, and like them not part of undo history.
+    pub(super) multi_selected: HashSet<ItemId>,
+    multi_select_anchor: Option<ItemId>,
+    /// An in-progress Ctrl+drag box-select, as viewport-space
+    /// `(start, current)` corners.
+    pub(super) box_select_drag: Option<((f32, f32), (f32, f32))>,
+    undo_stack: Vec<Vec<Item>>,
+    redo_stack: Vec<Vec<Item>>,
+    /// Set by undo/redo so [`State::finish_change`] doesn't record their
+    /// own item-list swap as a fresh edit (which would push the pre-undo
+    /// state straight back and wipe the redo stack).
+    history_jumped: bool,
 
-    (vertex_buffer, index_buffer)
+    pub(super) axis_labels: AxisLabels,
+    pub(super) region_labels: RegionLabels,
+    pub(super) show_axis_labels_panel: bool,
+    /// Whether the Inspector shows the editor rather than the read-only
+    /// summary — only ever set by its "Edit" button, and reset whenever
+    /// the primary selection changes.
+    pub(super) editing_selected: bool,
+    pub(super) new_item_form: NewItemForm,
+    pub(super) new_property_form: NewPropertyForm,
+    pub(super) bulk_edit_form: BulkEditForm,
+    /// Source of ids for items added at runtime — monotonic rather than
+    /// `items.len()`, which a delete would let collide.
+    next_item_ordinal: u64,
+
+    pub(super) settings: SettingsForm,
+    pub(super) generation_status: GenerationStatus,
+    /// Id of the in-flight generation request, if any. "Cancel" can't
+    /// stop the blocking request already running; it clears this, so the
+    /// result is dropped when it eventually arrives.
+    pub(super) generation_request: Option<u64>,
+    pub(super) suggest_property_key: String,
+    pub(super) suggestion_status: GenerationStatus,
+    /// Same as `generation_request`, for "Suggest values". The property
+    /// key travels with the result itself, since the draft may have
+    /// changed by the time it arrives.
+    pub(super) suggestion_request: Option<u64>,
+    next_request_id: u64,
+
+    /// Where "Save"/`Ctrl+S` write — see [`RenderConfig::save_path`].
+    pub(super) save_path: Option<PathBuf>,
+    pub(super) save_status: SaveStatus,
+    pub(super) export_path_draft: String,
+    pub(super) export_status: SaveStatus,
+    pub(super) import_path_draft: String,
+    pub(super) import_status: SaveStatus,
+    pub(super) screenshot_path_draft: String,
+    pub(super) screenshot_status: SaveStatus,
+
+    pub(super) bookmarks: Vec<CameraBookmark>,
+    pub(super) bookmark_name_draft: String,
+    pub(super) filter_presets: Vec<FilterPreset>,
+    pub(super) filter_preset_name_draft: String,
+    /// `Some` while a smooth camera move is interpolating. Direct manual
+    /// camera input cancels it; another discrete jump restarts it from
+    /// wherever the camera currently is.
+    camera_transition: Option<CameraTransition>,
 }
 
-fn create_egui(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    window: &Window,
-) -> (egui::Context, egui_winit::State, egui_wgpu::Renderer) {
-    let egui_ctx = egui::Context::default();
-    // egui defaults every plain `Label` (window titles, hint text,
-    // "Items" rows, counts, checkbox captions — practically everything
-    // that isn't a `TextEdit`) to drag-selectable, exactly like a text
-    // field: click-dragging across ordinary UI text highlights it for
-    // copying. Nothing in this app's own text is meant to be copied that
-    // way, and it's what was actually behind clicking around the UI
-    // seeming to "highlight" things unpredictably — an editable field
-    // (`TextEdit`) already has its own, deliberate selection handling
-    // (see `suppress_click_jitter_selection`); plain labels don't need
-    // this at all.
-    egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
-    let egui_winit = egui_winit::State::new(
-        egui_ctx.clone(),
-        egui::ViewportId::ROOT,
-        window,
-        Some(window.scale_factor() as f32),
-        None,
-        None,
-    );
-    let egui_renderer =
-        egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+/// Everything the panels display that's computed from the items and
+/// filters rather than stored — rebuilt by [`State::refresh`] after every
+/// change, so `view` only ever reads it.
+#[derive(Default)]
+pub(super) struct Derived {
+    /// Every item's tag and how many items have it (not just visible ones).
+    pub(super) tag_counts: BTreeMap<String, usize>,
+    pub(super) region_counts: RegionCounts,
+    pub(super) undo_labels: Vec<String>,
+    pub(super) redo_labels: Vec<String>,
+    /// `(id, name, tag)` of every item passing every filter, sorted by
+    /// name — the "Items" list, and the order a Ctrl+Shift+click range
+    /// selects across.
+    pub(super) visible_items: Vec<(ItemId, String, String)>,
+    pub(super) visible_order: Vec<ItemId>,
+    /// How many items lack the drafted "Suggest" key; `None` while blank.
+    pub(super) suggest_missing_count: Option<usize>,
+    /// Every item's id and name, sorted by name — the "Connections" picker.
+    pub(super) all_items_for_links: Vec<(ItemId, String)>,
+    pub(super) all_property_keys: BTreeSet<String>,
+    /// Every property key, its distinct values, and how many items hold each.
+    pub(super) property_value_counts: BTreeMap<String, BTreeMap<String, usize>>,
+    /// The subset of properties whose values are all numeric, bucketed.
+    pub(super) numeric_property_buckets: BTreeMap<String, Vec<NumericBucket>>,
+    pub(super) numeric_averages: BTreeMap<String, f64>,
+    pub(super) is_dirty: bool,
+    /// Every item's rendered cube color.
+    pub(super) item_colors: HashMap<ItemId, [f32; 3]>,
+    /// Per-value size multipliers for `size_by_property`.
+    pub(super) size_by_scales: Option<HashMap<String, f32>>,
+}
 
-    (egui_ctx, egui_winit, egui_renderer)
+/// What [`State::finish_change`] compares against to decide whether the
+/// handled message edited the items (an undo step) or hid a region (a
+/// camera reframe).
+pub(super) struct ChangeBaseline {
+    items: Vec<Item>,
+    filter: RegionFilter,
 }
 
 fn ray_sphere_hit(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Option<f32> {
@@ -638,386 +568,11 @@ fn ray_sphere_hit(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> O
     }
 
     let t = -b - discriminant.sqrt();
-    (t >= 0.0).then_some(t)
-}
-
-/// A finished background property-suggestion request's outcome: the
-/// property key it was actually for, paired with what the model
-/// suggested, or an error message — see `State::suggestion_rx`'s own doc
-/// comment for why the key travels in here rather than being read back
-/// from the draft field later. A named alias since the nested `Result`/
-/// `Vec`/tuple shape otherwise trips `clippy::type_complexity`.
-type SuggestionResult = Result<(String, Vec<ollama::PropertySuggestion>), ollama::OllamaError>;
-
-/// Owns the GPU device, surface, buffers, and pipelines for one
-/// rendering window, plus the item data and interactive UI state
-/// (region filter, hidden tags, selection) that drive what's drawn.
-pub struct State {
-    window: Arc<Window>,
-
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    size: PhysicalSize<u32>,
-
-    camera: Camera,
-    camera_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-
-    item_vertex_buffer: wgpu::Buffer,
-    item_index_buffer: wgpu::Buffer,
-    index_count: u32,
-
-    instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
-    instance_count: u32,
-
-    compass_buffer: wgpu::Buffer,
-    compass_capacity: usize,
-    compass_count: u32,
-    compass_reach: f32,
-
-    highlight_buffer: wgpu::Buffer,
-    highlight_capacity: usize,
-    highlight_count: u32,
-
-    /// Lines for the "Item connections" feature (see `Item::links`'s doc
-    /// comment) — rebuilt every frame from the current items and
-    /// filters, same as `compass_buffer`/`highlight_buffer` above.
-    connection_buffer: wgpu::Buffer,
-    connection_capacity: usize,
-    connection_count: u32,
-
-    /// Wireframe boxes for the "Group boxes by" feature (see
-    /// `group_by_property`) — rebuilt every frame the same way
-    /// `connection_buffer` is.
-    group_buffer: wgpu::Buffer,
-    group_capacity: usize,
-    group_count: u32,
-
-    item_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
-
-    depth: DepthTexture,
-    msaa: MsaaTarget,
-    clear_color: wgpu::Color,
-
-    egui_ctx: egui::Context,
-    egui_winit: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
-
-    items: Vec<Item>,
-    filter: RegionFilter,
-    hidden_tags: HashSet<String>,
-    /// Live search draft — an item must match this (see
-    /// `geometry::item_matches_search`), in addition to `filter` and
-    /// `hidden_tags`, to be drawn, pickable, or labeled. Empty
-    /// matches everything.
-    search_query: String,
-    /// Per-tag color overrides from the "Tags" panel's color
-    /// picker — sticky like `hidden_tags` (not pruned when a
-    /// tag temporarily has no items), so a customized color still
-    /// applies if that tag's name is used again later.
-    custom_colors: HashMap<String, [f32; 3]>,
-    /// The "Properties" panel's generalization of `hidden_tags` to
-    /// every other property key items carry (`role`, `team`, `loc`,
-    /// ...) — keyed by property key, then holding the hidden *values* of
-    /// that key, so `role` and `team` (say) filter independently of each
-    /// other, the same way each region-filter flag does. An item is
-    /// hidden if *any* of its property values is hidden under its own
-    /// key (see `geometry::item_is_visible`).
-    hidden_property_values: HashMap<String, HashSet<String>>,
-    /// The "Properties" panel's per-value color, one level deeper than
-    /// `custom_colors` (keyed by property key, then value) — a purely
-    /// local visual aid for scanning that panel *unless* its key is also
-    /// `color_by_property`, in which case these are exactly the colors
-    /// `render` looks up per item for the 3D view too (see
-    /// `color_by_colors` in `render`), the same way `custom_colors`
-    /// already does for Tag.
-    property_value_colors: HashMap<String, HashMap<String, [f32; 3]>>,
-    /// Which property's values decide each cube's color in the 3D view
-    /// this frame — `None` (the default) keeps the original behavior of
-    /// always coloring by `Item::tag`; `Some(key)` switches to
-    /// `key`'s own per-value colors instead (a low-to-high gradient for a
-    /// numeric property like `loc`, or the same per-value colors as
-    /// `property_value_colors`/the deterministic hash default for a
-    /// categorical one — see `render`'s `color_by_colors`). Set from the
-    /// "Properties" panel's "Color boxes by" selector
-    /// (`ui::draw_property_filters`); pruned back to `None` in `render`
-    /// if the chosen key stops existing, the same staleness handling
-    /// `hidden_numeric_buckets` gets.
-    color_by_property: Option<String>,
-    /// Which *numeric* property's values decide each cube's size in the
-    /// 3D view this frame, on top of `cube_scale` — the "Properties"
-    /// panel's "Scale boxes by" selector, the same idea as
-    /// `color_by_property` but restricted to numeric properties (see
-    /// `render`'s `size_by_scales`) since there's no meaningful "small
-    /// vs. large" ordering for a plain category. `None` (the default)
-    /// renders every cube at its unscaled size, same as before this
-    /// selector existed; pruned back to `None` in `render` if the chosen
-    /// key stops being numeric (or stops existing), the same staleness
-    /// handling `color_by_property` gets.
-    size_by_property: Option<String>,
-    /// Which property's values get an enclosing wireframe box drawn
-    /// around every *currently-visible* group of 2+ items sharing one —
-    /// the "Properties" panel's "Group boxes by" selector (see `render`'s
-    /// `group_by_colors` and `geometry::build_group_boxes`). Unlike
-    /// `size_by_property`, not restricted to numeric properties —
-    /// grouping doesn't need an ordering, just a partition, so a
-    /// category like `team` groups exactly as well as a number does.
-    /// `None` (the default) draws no boxes at all; pruned back to `None`
-    /// in `render` if the chosen key stops existing, the same staleness
-    /// handling `color_by_property` gets.
-    group_by_property: Option<String>,
-    /// Live rename drafts for the "Properties" panel, one level deeper
-    /// than `tag_name_drafts` for the same reason `hidden_property_values`
-    /// is one level deeper than `hidden_tags` — a draft belongs to
-    /// one specific value of one specific property key.
-    property_value_drafts: HashMap<String, HashMap<String, String>>,
-    /// Live rename drafts for a property *key* itself (e.g. turning
-    /// `loc` into `volume_ml` while every item keeps its existing
-    /// value) — same shape and persistence rationale as
-    /// `tag_name_drafts`, just for the key rather than a value.
-    property_key_drafts: HashMap<String, String>,
-    /// Which buckets are hidden for a *numeric* property (see
-    /// `numeric_buckets_for`) — keyed by property key, then holding the
-    /// bit pattern (`f64::to_bits`) of each hidden bucket's own
-    /// `(low, high)` bounds, *not* its position in the current bucket
-    /// list (and not `low` alone — two different bucket counts can
-    /// "nicely" round to boundaries that share a `low` while covering
-    /// different spans, e.g. a `low: 100.0` bucket that's `[100, 150)`
-    /// under one bucket count and `[100, 200)` under another; only the
-    /// full range identifies "the same bucket"). Buckets are recomputed
-    /// from scratch every frame from the property's observed value range
-    /// and target bucket count (`numeric_bucket_counts`), so a plain
-    /// index would silently point at a *different* range the moment
-    /// either one changes (e.g. an edit shifts the observed min/max, or
-    /// the "Buckets" slider moves) — same failure `hidden_numeric_buckets`'s
-    /// sibling `retain` calls below already guard against for a property
-    /// that stops being numeric entirely, just for the layout shifting
-    /// underneath an unchanged key instead. Keying by the bounds
-    /// themselves means a layout change simply makes a stale entry stop
-    /// matching anything (the bucket quietly becomes visible again)
-    /// rather than silently hiding whatever unrelated range now happens
-    /// to land at that old index. `State::render` syncs this into
-    /// `hidden_property_values` every frame (every value in a hidden
-    /// bucket, hidden the normal way) rather than every filtering call
-    /// site needing to know numeric buckets exist at all.
-    hidden_numeric_buckets: HashMap<String, HashSet<(u64, u64)>>,
-    /// How many buckets each numeric property's "Properties" panel
-    /// section aims for — the slider next to that section's rows, one
-    /// entry per property key that's been adjusted away from
-    /// `DEFAULT_NUMERIC_BUCKET_COUNT` (an absent key just uses that
-    /// default, same as `custom_colors` only holds entries for
-    /// tags actually recolored).
-    numeric_bucket_counts: HashMap<String, usize>,
-    /// Per-numeric-property gradient customization — see
-    /// [`GradientStyle`]'s doc comment. One entry per property key
-    /// that's had its "Contrast"/"Low color"/"High color" adjusted away
-    /// from `GradientStyle::default()`, same sparse-entries convention
-    /// as `numeric_bucket_counts`.
-    gradient_styles: HashMap<String, GradientStyle>,
-    /// Whether the floating name bubble above every visible item is
-    /// drawn — the "Search" panel's "Show item name labels" checkbox,
-    /// for decluttering a dense map's text overlay without hiding the
-    /// cubes/legend themselves.
-    show_item_labels: bool,
-    /// Whether the compass rose (arms + boundary + its floating axis
-    /// labels) is drawn — the "Search" panel's "Show compass rose"
-    /// checkbox, for a pure item-cloud view. The item cubes and their own
-    /// labels are unaffected either way.
-    show_compass: bool,
-    /// Whether "Item connections" lines (see `Item::links`'s doc comment)
-    /// are drawn — the "Search" panel's "Show connections" checkbox,
-    /// same declutter rationale as `show_compass`/`show_item_labels`.
-    /// The connections themselves (and the Inspector's editor for them)
-    /// are unaffected either way — this only gates whether the lines are
-    /// drawn.
-    show_connections: bool,
-    /// How large item cubes render, as a multiple of their original unit
-    /// size — the "Search" panel's "Cube size" slider. Applied by
-    /// rewriting `item_vertex_buffer`'s contents when it changes (see
-    /// `render`'s handling of `cube_scale_before`); [`PICK_RADIUS`] and
-    /// `HIGHLIGHT_HALF_EXTENT` are scaled by the same factor at their own
-    /// use sites so picking and the selection wireframe keep matching
-    /// the cube's actual rendered size.
-    cube_scale: f32,
-    /// Whether the "Help" panel (keyboard shortcut reference) is shown —
-    /// toggled by the `H` key (bound in `app.rs`), off by default so it
-    /// doesn't crowd the screen unasked; a small hint in "Search" ("Press
-    /// H for keyboard shortcuts") is what makes it discoverable at all.
-    show_help: bool,
-    /// Whether the floating panels use egui's built-in dark or light
-    /// visual style — the "Settings" panel's "Dark mode" checkbox.
-    /// Doesn't touch the 3D viewport itself (its clear color, item name
-    /// labels, compass/minimap text, and connection lines are all
-    /// painted with their own fixed colors, independent of egui's theme,
-    /// since they need to stay legible against the rendered scene rather
-    /// than against whatever the panel chrome happens to be) — only the
-    /// windows/buttons/text fields change. Applied via `egui::Context::
-    /// set_visuals` in `render`, which only actually takes effect
-    /// starting the *next* frame's painting, same as any other toggle
-    /// read fresh each frame rather than reacted to instantly mid-frame.
-    dark_mode: bool,
-    /// One name-edit draft per distinct tag, seeded from its
-    /// current name — see `ui::draw_tag_rows`'s doc comment.
-    tag_name_drafts: HashMap<String, String>,
-    selected_id: Option<ItemId>,
-    compare_id: Option<ItemId>,
-    /// A separate, independent selection from `selected_id`/`compare_id`
-    /// — built up in the "Items" panel with Ctrl+click (toggle one) and
-    /// Ctrl+Shift+click (add a range), for bulk operations (currently
-    /// just "Delete N selected") rather than Inspector's single-item
-    /// view/edit/compare. Deliberately not part of the undo-history diff
-    /// (see `record_undo_step`) — it's UI selection state, not item
-    /// data, same as `selected_id`/`compare_id`.
-    multi_selected: HashSet<ItemId>,
-    /// The last item added to `multi_selected` via a plain Ctrl+click —
-    /// the reference point a following Ctrl+Shift+click range-selects
-    /// from. `None` clears it back to "no anchor yet".
-    multi_select_anchor: Option<ItemId>,
-    /// Screen-space (physical-pixel) drag rectangle for an in-progress
-    /// Ctrl+drag box-select, as `(start, current)` — `Some` while
-    /// dragging (a left-press with Ctrl held, in Orbit mode; bound in
-    /// `app.rs`), drawn each frame as a translucent rectangle (see
-    /// `render`) so it's visible what's about to be added to
-    /// `multi_selected`. `None` the rest of the time.
-    box_select_drag: Option<((f32, f32), (f32, f32))>,
-    /// Item-list snapshots to step back to on `Ctrl+Z`/"Undo" — covers
-    /// every kind of edit (add/delete/duplicate/property/position/name/
-    /// tag changes, a rename, a finished generation), built by
-    /// diffing before/after each frame's edits (see `render`). Bounded
-    /// by [`MAX_UNDO_STEPS`]; a fresh edit clears `redo_stack`.
-    undo_stack: Vec<Vec<Item>>,
-    /// Snapshots to step forward to on `Ctrl+Shift+Z`/"Redo" — populated
-    /// only by [`State::undo`] itself, so it's always exactly "what
-    /// undo just moved away from", in order.
-    redo_stack: Vec<Vec<Item>>,
-
-    axis_labels: AxisLabels,
-    region_labels: RegionLabels,
-    /// Whether the "Axis Labels" editor panel is shown at all — the
-    /// "Regions" panel's "Show axis label editor" checkbox. Off by
-    /// default: renaming the compass directions is a rare, one-off
-    /// cosmetic tweak, not something worth a permanent panel (even a
-    /// collapsed one) most sessions never touch.
-    show_axis_labels_panel: bool,
-    /// Whether the selected item's Inspector panel shows the live editor
-    /// rather than the read-only summary — never set by selection alone
-    /// (only by pressing "Edit"), so clicking around to look at items
-    /// can't accidentally start changing one. Reset to `false` whenever
-    /// the primary selection changes (see `pick_and_select`).
-    editing_selected: bool,
-    new_item_form: NewItemForm,
-    /// Draft key/value for the selected item's "Add property" row —
-    /// reset whenever the primary selection changes (see
-    /// `pick_and_select`), so leftover draft text can't get attributed
-    /// to a newly selected, unrelated item.
-    new_property_form: NewPropertyForm,
-    /// Draft offset/tag for the "Items" panel's bulk-edit section —
-    /// see [`BulkEditForm`].
-    bulk_edit_form: BulkEditForm,
-    /// Source of unique ids for items added at runtime — a monotonic
-    /// counter rather than `self.items.len()`, since items can now be
-    /// deleted, which would otherwise let a fresh item collide with an
-    /// earlier one's id.
-    next_item_ordinal: u64,
-
-    settings: SettingsForm,
-    generation_status: GenerationStatus,
-    /// `Some` while a background generation thread is running — polled
-    /// non-blockingly each frame in `render`. `ollama::generate_graph`
-    /// blocks on network I/O, so it runs on a spawned thread rather than
-    /// here, to avoid freezing the whole renderer for however long
-    /// Ollama takes to respond.
-    generation_rx: Option<mpsc::Receiver<Result<Vec<GeneratedItem>, ollama::OllamaError>>>,
-
-    /// Draft property key for "Suggest a property with Ollama" — persisted
-    /// for the same reason every other draft in this module is.
-    suggest_property_key: String,
-    suggestion_status: GenerationStatus,
-    /// `Some` while a background property-suggestion thread is running —
-    /// same non-blocking-poll rationale as `generation_rx`. The property
-    /// key the in-flight request was actually made for travels inside the
-    /// channel's own success payload, alongside the suggestions
-    /// themselves, rather than being re-read from `suggest_property_key`
-    /// on completion — that draft can (and, given how long a request may
-    /// take, plausibly will) hold different text by the time a response
-    /// arrives, and applying a stale request's results under whatever key
-    /// happens to be typed *now* would silently mislabel them.
-    suggestion_rx: Option<mpsc::Receiver<SuggestionResult>>,
-
-    /// Where "Save"/`Ctrl+S` write items back to — `None` (no save
-    /// affordance shown at all) unless the embedding app configured one
-    /// via [`RenderConfig::save_path`].
-    save_path: Option<PathBuf>,
-    save_status: SaveStatus,
-    /// `Some` while a background save thread is running — same non-
-    /// blocking-poll rationale as `generation_rx`: writing a large item
-    /// map (up to `model::MAX_ITEMS`) to disk shouldn't stall rendering.
-    save_rx: Option<mpsc::Receiver<Result<usize, ItemMapError>>>,
-    /// Draft path for "Export visible items..." — persisted for the same
-    /// reason every other draft in this module is. Independent of
-    /// `save_path`: exporting works with no `RenderConfig::save_path`
-    /// configured at all, since the user types the destination directly.
-    export_path_draft: String,
-    export_status: SaveStatus,
-    /// Same rationale as `save_rx`, for [`State::export_visible`].
-    export_rx: Option<mpsc::Receiver<Result<usize, ItemMapError>>>,
-    /// Draft path for "Import from...", the counterpart to
-    /// `export_path_draft` — loads another JSON file and merges its
-    /// items into the current map (see [`State::import_from`]).
-    import_path_draft: String,
-    import_status: SaveStatus,
-    /// `Some` while a background import *load* is running — same non-
-    /// blocking-poll rationale as `generation_rx`. Only the (I/O-bound)
-    /// load itself happens on the thread; the `merge_items` mutation is
-    /// applied on the main thread once it finishes (see `State::render`'s
-    /// handling, folded into the same undo step as a finished Ollama
-    /// generation/suggestion), so the per-frame undo diff stays exact.
-    import_rx: Option<mpsc::Receiver<Result<ItemMap, ItemMapError>>>,
-    /// Draft path for "Screenshot" — same persistence rationale as every
-    /// other draft in this module.
-    screenshot_path_draft: String,
-    screenshot_status: SaveStatus,
-    /// `true` for exactly the one frame after "Save Screenshot" is
-    /// clicked — the capture (see [`State::capture_screenshot`]) needs
-    /// the frame already rendered but not yet presented, so it can only
-    /// happen from inside `render` itself, not from the button-click
-    /// handling that requests it.
-    screenshot_requested: bool,
-
-    /// Saved camera viewpoints — up to [`MAX_BOOKMARKS`], jumpable by
-    /// clicking "Go" in the "Bookmarks" panel or pressing the matching
-    /// number key (`1`-`9`, bound in `app.rs`).
-    bookmarks: Vec<CameraBookmark>,
-    /// Draft name for the next "Save current view" — persisted for the
-    /// same reason every other draft in this module is; cleared once the
-    /// save actually happens (see `render`'s handling of
-    /// `bookmark_save_clicked`).
-    bookmark_name_draft: String,
-    /// Saved filter combinations — up to [`MAX_FILTER_PRESETS`], applied
-    /// via the "Search" panel's "Filter presets" section. See
-    /// [`FilterPreset`]'s own doc comment for exactly what's captured.
-    filter_presets: Vec<FilterPreset>,
-    /// Draft name for the next "Save current filters" — same persistence
-    /// rationale as `bookmark_name_draft`.
-    filter_preset_name_draft: String,
-    /// `Some` while a smooth camera move (see [`State::
-    /// start_camera_transition`]) is interpolating rather than having
-    /// already landed — advanced (and cleared once finished) once per
-    /// frame in `render`. Direct manual camera input (orbit/zoom/
-    /// free-fly) cancels it outright rather than letting the
-    /// interpolation keep fighting the user for control; a *different*
-    /// discrete jump (another bookmark, a reframe, a focus) instead
-    /// starts a fresh transition from wherever the camera currently is,
-    /// smoothly redirecting rather than restarting from scratch.
-    camera_transition: Option<CameraTransition>,
-
-    /// Each floating panel's actual screen rect (egui points) as of the
-    /// last completed frame — see [`State::point_is_over_ui`].
-    ui_panel_rects: Vec<egui::Rect>,
+    if t >= 0.0 {
+        return Some(t);
+    }
+    let t_far = -b + discriminant.sqrt();
+    (t_far >= 0.0).then_some(t_far)
 }
 
 /// Draft values for the "Settings" panel's graph-generation form,
@@ -1025,7 +580,7 @@ pub struct State {
 pub(super) struct SettingsForm {
     pub(super) ollama_host: String,
     pub(super) ollama_model: String,
-    pub(super) graph_prompt: String,
+    pub(super) graph_prompt: text_editor::Content,
     pub(super) replace_existing: bool,
 }
 
@@ -1035,7 +590,7 @@ impl Default for SettingsForm {
             // Ollama's own default listen address.
             ollama_host: "http://localhost:11434".to_owned(),
             ollama_model: "llama3.2".to_owned(),
-            graph_prompt: String::new(),
+            graph_prompt: text_editor::Content::new(),
             replace_existing: false,
         }
     }
@@ -1510,185 +1065,35 @@ impl Default for BulkEditForm {
 }
 
 impl State {
-    /// Initializes GPU resources with default rendering settings.
-    pub async fn new(window: Arc<Window>, items: &ItemMap) -> Result<Self, RendererError> {
-        Self::with_config(window, items, RenderConfig::default()).await
-    }
-
-    /// Initializes GPU resources. Returns an error rather than panicking
-    /// on adapter/device acquisition failure, since "no compatible GPU"
-    /// is expected and recoverable, not a violated invariant.
-    pub async fn with_config(
-        window: Arc<Window>,
+    /// Builds the state for `items`, with the camera framed on them for a
+    /// `viewport`-sized (logical pixels) view.
+    pub fn new(
         items: &ItemMap,
         render_config: RenderConfig,
-    ) -> Result<Self, RendererError> {
-        let size = window.inner_size();
-
-        let (surface, adapter, device, queue) = create_gpu(&window).await?;
-        let config = configure_surface(&surface, &adapter, &device, size)?;
-
-        let items: Vec<Item> = items.iter().cloned().collect();
-
-        let camera = frame_camera(&config, &items);
-        let (camera_buffer, camera_layout, camera_bind_group) =
-            create_camera_binding(&device, &camera);
-
-        let item_shader =
-            device.create_shader_module(wgpu::include_wgsl!("../../shaders/item.wgsl"));
-        let line_shader =
-            device.create_shader_module(wgpu::include_wgsl!("../../shaders/compass.wgsl"));
-
-        let (item_vertex_buffer, item_index_buffer) = create_geometry_buffers(&device);
-
-        let filter = RegionFilter::default();
-        let hidden_tags = HashSet::new();
-        let custom_colors = HashMap::new();
-        let hidden_property_values: HashMap<String, HashSet<String>> = HashMap::new();
-
-        let instances = build_visible_instances(
-            &items,
-            filter,
-            &hidden_tags,
-            &hidden_property_values,
-            "",
-            &custom_colors,
-            None,
-            None,
-        );
-        let (instance_buffer, instance_capacity) = create_buffer(
-            &device,
-            &instances,
-            "Item Instance Buffer",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-
+        window_title: &str,
+        viewport: (f32, f32),
+    ) -> Self {
+        let mut items: Vec<Item> = items.iter().cloned().collect();
+        backfill_property_keys(&mut items);
+        let saved_items_snapshot = render_config.save_path.is_some().then(|| items.clone());
+        let camera = frame_camera(viewport, &items);
         let compass_reach = compass_reach_for(&items);
-        let compass_lines = build_compass_lines(compass_reach, filter);
-        let (compass_buffer, compass_capacity) = create_buffer(
-            &device,
-            &compass_lines,
-            "Compass Line Buffer",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
 
-        let (highlight_buffer, highlight_capacity) = create_buffer::<LineVertex>(
-            &device,
-            &[],
-            "Highlight Line Buffer",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-
-        let (connection_buffer, connection_capacity) = create_buffer::<LineVertex>(
-            &device,
-            &[],
-            "Connection Line Buffer",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-
-        let (group_buffer, group_capacity) = create_buffer::<LineVertex>(
-            &device,
-            &[],
-            "Group Box Line Buffer",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-
-        let sample_count = render_config.antialiasing.sample_count();
-
-        let item_pipeline = pipeline::create_item_pipeline(
-            &device,
-            &item_shader,
-            &camera_layout,
-            config.format,
-            sample_count,
-        );
-        let line_pipeline = pipeline::create_line_pipeline(
-            &device,
-            &line_shader,
-            &camera_layout,
-            config.format,
-            sample_count,
-        );
-
-        let depth = DepthTexture::new(&device, &config, sample_count);
-        let msaa = MsaaTarget::new(&device, &config, sample_count);
-
-        let (egui_ctx, egui_winit, egui_renderer) = create_egui(&device, config.format, &window);
-
-        Ok(Self {
-            window,
-            surface,
-            device,
-            queue,
-            config,
-            size,
+        let mut state = Self {
             camera,
-            camera_buffer,
-            camera_bind_group,
-            item_vertex_buffer,
-            item_index_buffer,
-            index_count: CUBE_INDICES.len() as u32,
-            instance_buffer,
-            instance_capacity,
-            instance_count: instances.len() as u32,
-            compass_buffer,
-            compass_capacity,
-            compass_count: compass_lines.len() as u32,
+            viewport,
             compass_reach,
-            highlight_buffer,
-            highlight_capacity,
-            highlight_count: 0,
-            connection_buffer,
-            connection_capacity,
-            connection_count: 0,
-            group_buffer,
-            group_capacity,
-            group_count: 0,
-            item_pipeline,
-            line_pipeline,
-            depth,
-            msaa,
-            clear_color: render_config.clear_color,
-            egui_ctx,
-            egui_winit,
-            egui_renderer,
-            axis_labels: render_config.axis_labels,
-            region_labels: render_config.region_labels,
-            show_axis_labels_panel: false,
-            editing_selected: false,
-            new_item_form: NewItemForm::default(),
-            new_property_form: NewPropertyForm::default(),
-            bulk_edit_form: BulkEditForm::default(),
+            dark_clear_color: render_config.clear_color,
+            sample_count: render_config.antialiasing.sample_count(),
+            geometry: SceneGeometry::default(),
+            derived: Derived::default(),
             next_item_ordinal: items.len() as u64,
-            settings: SettingsForm::default(),
-            generation_status: GenerationStatus::Idle,
-            generation_rx: None,
-            suggest_property_key: String::new(),
-            suggestion_status: GenerationStatus::Idle,
-            suggestion_rx: None,
-            save_path: render_config.save_path,
-            save_status: SaveStatus::Idle,
-            save_rx: None,
-            export_path_draft: String::new(),
-            export_status: SaveStatus::Idle,
-            export_rx: None,
-            import_path_draft: String::new(),
-            import_status: SaveStatus::Idle,
-            import_rx: None,
-            screenshot_path_draft: String::new(),
-            screenshot_status: SaveStatus::Idle,
-            screenshot_requested: false,
-            bookmarks: Vec::new(),
-            bookmark_name_draft: String::new(),
-            filter_presets: Vec::new(),
-            filter_preset_name_draft: String::new(),
-            camera_transition: None,
             items,
-            filter,
-            hidden_tags,
+            filter: RegionFilter::default(),
+            hidden_tags: HashSet::new(),
             search_query: String::new(),
-            custom_colors,
-            hidden_property_values,
+            custom_colors: HashMap::new(),
+            hidden_property_values: HashMap::new(),
             property_value_colors: HashMap::new(),
             color_by_property: None,
             size_by_property: None,
@@ -1707,378 +1112,523 @@ impl State {
             tag_name_drafts: HashMap::new(),
             selected_id: None,
             compare_id: None,
+            hovered_id: None,
+            cached_size_by_scales: None,
+            free_fly_hud: None,
+            saved_items_snapshot,
+            window_base_title: window_title.to_owned(),
             multi_selected: HashSet::new(),
             multi_select_anchor: None,
             box_select_drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            ui_panel_rects: Vec::new(),
-        })
+            history_jumped: false,
+            axis_labels: render_config.axis_labels,
+            region_labels: render_config.region_labels,
+            show_axis_labels_panel: false,
+            editing_selected: false,
+            new_item_form: NewItemForm::default(),
+            new_property_form: NewPropertyForm::default(),
+            bulk_edit_form: BulkEditForm::default(),
+            settings: SettingsForm::default(),
+            generation_status: GenerationStatus::Idle,
+            generation_request: None,
+            suggest_property_key: String::new(),
+            suggestion_status: GenerationStatus::Idle,
+            suggestion_request: None,
+            next_request_id: 0,
+            save_path: render_config.save_path,
+            save_status: SaveStatus::Idle,
+            export_path_draft: String::new(),
+            export_status: SaveStatus::Idle,
+            import_path_draft: String::new(),
+            import_status: SaveStatus::Idle,
+            screenshot_path_draft: String::new(),
+            screenshot_status: SaveStatus::Idle,
+            bookmarks: Vec::new(),
+            bookmark_name_draft: String::new(),
+            filter_presets: Vec::new(),
+            filter_preset_name_draft: String::new(),
+            camera_transition: None,
+        };
+        state.refresh();
+        state
     }
 
-    /// Reconfigures the surface and camera aspect ratio for a new
-    /// window size; ignored while minimized (`0x0`).
-    pub fn resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
+    /// Tracks a new viewport size (logical pixels), keeping the camera's
+    /// aspect ratio in step. Ignored while minimized (`0x0`).
+    pub(super) fn set_viewport(&mut self, width: f32, height: f32) {
+        if width <= 0.0 || height <= 0.0 || (width, height) == self.viewport {
             return;
         }
-
-        self.size = size;
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.device, &self.config);
-        self.depth.resize(&self.device, &self.config);
-        self.msaa.resize(&self.device, &self.config);
-        self.camera.resize(AspectRatio::new(
-            self.config.width as f32,
-            self.config.height as f32,
-        ));
-    }
-
-    /// Re-uploads the camera's view-projection matrix to the GPU.
-    /// [`State::render`] already calls this itself at the right point
-    /// (after any filter-triggered reframe), so callers using it don't
-    /// need to call this separately — kept public for anyone driving the
-    /// camera without going through `render`.
-    pub fn update(&mut self) {
-        self.queue.write_buffer(
-            &self.camera_buffer,
-            0,
-            bytemuck::bytes_of(&self.camera.uniform()),
-        );
-    }
-
-    /// The OS window this state is rendering into.
-    pub fn window(&self) -> &Window {
-        &self.window
+        self.viewport = (width, height);
+        self.camera.resize(AspectRatio::new(width, height));
     }
 
     /// A fresh, independent snapshot of the current items as an
-    /// [`ItemMap`] — e.g. so an embedding app can persist live edits
-    /// itself, beyond whatever [`RenderConfig::save_path`] already
-    /// covers. `render`'s own `Vec<Item>` isn't itself an `ItemMap` (see
-    /// `fresh_item_id`'s doc comment for why), so this rebuilds one.
+    /// [`ItemMap`] — what [`crate::renderer::run`] returns on exit.
     pub fn item_map(&self) -> ItemMap {
         self.items.iter().cloned().collect()
     }
 
-    /// Writes the current items back to `save_path` (see
-    /// [`RenderConfig::save_path`]) on a spawned thread — polled non-
-    /// blockingly in `render` via `save_rx`, same rationale as
-    /// `generation_rx` — and records the outcome in `save_status` once it
-    /// finishes. A silent no-op when no save path was configured (the
-    /// only callers of this — the "Save" button, the `Ctrl+S` shortcut —
-    /// are themselves only shown/wired up when one is) or while a save is
-    /// already in flight. Writes CSV instead of the default JSON if
-    /// `save_path` itself ends in `.csv` (see [`is_csv_path`]) — whatever
-    /// format the embedding app configured is what every save keeps
-    /// writing back to.
-    fn save_to_disk(&mut self) {
+    /// The window title: the configured base title, with a trailing "•"
+    /// while there are unsaved changes to a configured save path.
+    pub(super) fn title(&self) -> String {
+        if self.save_path.is_some() && self.derived.is_dirty {
+            format!("{} •", self.window_base_title)
+        } else {
+            self.window_base_title.clone()
+        }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+
+    /// Writes the current items back to `save_path` in the background
+    /// (CSV if it ends in `.csv`, otherwise JSON) — "Save"/`Ctrl+S`. A
+    /// no-op without a configured save path or while a save is running.
+    pub(super) fn save_to_disk(&mut self) -> Task<Message> {
         let Some(path) = self.save_path.clone() else {
-            return;
+            return Task::none();
         };
-        if self.save_rx.is_some() {
-            return;
+        if matches!(self.save_status, SaveStatus::InProgress) {
+            return Task::none();
         }
 
         let map = self.item_map();
         log::debug!("saving {} items to {}", map.len(), path.display());
-        let (tx, rx) = mpsc::channel();
-        self.save_rx = Some(rx);
         self.save_status = SaveStatus::InProgress;
-
-        std::thread::spawn(move || {
-            let result = if is_csv_path(&path) {
-                map.save_to_csv_file(&path)
-            } else {
-                map.save_to_file(&path)
-            }
-            .map(|()| map.len());
-            let _ = tx.send(result);
-        });
+        Task::perform(
+            run_blocking(move || {
+                if is_csv_path(&path) {
+                    map.save_to_csv_file(&path)
+                } else {
+                    map.save_to_file(&path)
+                }
+                .map(|()| map.len())
+                .map_err(|err| err.to_string())
+            }),
+            |result| {
+                Message::SaveFinished(
+                    result.unwrap_or_else(|| Err("save thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
     }
 
-    /// Writes only the items currently passing the region/tag/
-    /// search filters (the same set that's drawn/pickable — see
-    /// `geometry::item_is_visible`) to `path`, as its own independent
-    /// JSON (or, if `path` ends in `.csv` — see [`is_csv_path`] — CSV)
-    /// file — "Export visible items..." in "Settings". Unlike
-    /// [`State::save_to_disk`], `path` is caller-supplied on the spot
-    /// (a text field, not [`RenderConfig::save_path`]) and always
-    /// available, since exporting a slice doesn't require the embedding
-    /// app to have configured anything up front. Backgrounded the same
-    /// way `save_to_disk` is, via `export_rx`.
-    fn export_visible(&mut self, path: &str) {
-        let path = path.trim();
+    pub(super) fn finish_save(&mut self, result: Result<usize, String>) {
+        match result {
+            Ok(count) => {
+                log::debug!("saved {count} items");
+                self.save_status = SaveStatus::Success(count);
+                // The snapshot is of the items as they are *now*, not as
+                // they were when the save started; an edit made while it
+                // ran would show as saved. Same window the original had.
+                self.saved_items_snapshot = Some(self.items.clone());
+            }
+            Err(err) => {
+                log::warn!("save failed: {err}");
+                self.save_status = SaveStatus::Error(err);
+            }
+        }
+    }
+
+    /// Writes only the currently-visible items to `export_path_draft` in
+    /// the background — "Export visible items...".
+    pub(super) fn export_visible(&mut self) -> Task<Message> {
+        let path = self.export_path_draft.trim().to_owned();
         if path.is_empty() {
             self.export_status = SaveStatus::Error("enter a file path first".to_owned());
-            return;
+            return Task::none();
         }
-        if self.export_rx.is_some() {
-            return;
+        if matches!(self.export_status, SaveStatus::InProgress) {
+            return Task::none();
         }
-        let path = path.to_owned();
 
         let visible: ItemMap = self
             .items
             .iter()
-            .filter(|item| {
-                item_is_visible(
-                    item,
-                    self.filter,
-                    &self.hidden_tags,
-                    &self.hidden_property_values,
-                    &self.search_query,
-                )
-            })
+            .filter(|item| self.is_visible(item))
             .cloned()
             .collect();
 
         log::debug!("exporting {} visible items to {path}", visible.len());
-        let (tx, rx) = mpsc::channel();
-        self.export_rx = Some(rx);
         self.export_status = SaveStatus::InProgress;
-
-        std::thread::spawn(move || {
-            let result = if is_csv_path(Path::new(&path)) {
-                visible.save_to_csv_file(&path)
-            } else {
-                visible.save_to_file(&path)
-            }
-            .map(|()| visible.len());
-            let _ = tx.send(result);
-        });
+        Task::perform(
+            run_blocking(move || {
+                if is_csv_path(Path::new(&path)) {
+                    visible.save_to_csv_file(&path)
+                } else {
+                    visible.save_to_file(&path)
+                }
+                .map(|()| visible.len())
+                .map_err(|err| err.to_string())
+            }),
+            |result| {
+                Message::ExportFinished(
+                    result.unwrap_or_else(|| Err("export thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
     }
 
-    /// Starts loading `path` as an [`ItemMap`] — JSON, or, if `path` ends
-    /// in `.csv` (see [`is_csv_path`]), CSV — on a spawned thread; "Import
-    /// from..." in "Settings", the counterpart to
-    /// [`State::export_visible`]. Only the load itself runs here — see
-    /// `import_rx`'s doc comment for why the merge is applied elsewhere,
-    /// in `render`. Merges rather than replaces: an imported item whose
-    /// id matches an existing one overwrites it in place (same collision
-    /// rule as [`ItemMap::push`]); anything new is appended. Goes through
-    /// the normal per-frame undo-history diff like any other edit, so an
-    /// unwanted import is a plain `Ctrl+Z` away.
-    fn import_from(&mut self, path: &str) {
-        let path = path.trim();
+    pub(super) fn finish_export(&mut self, result: Result<usize, String>) {
+        self.export_status = match result {
+            Ok(count) => {
+                log::debug!("exported {count} items");
+                SaveStatus::Success(count)
+            }
+            Err(err) => {
+                log::warn!("export failed: {err}");
+                SaveStatus::Error(err)
+            }
+        };
+    }
+
+    /// Loads `import_path_draft` in the background — "Import from...".
+    /// Only the load runs off-thread; [`State::finish_import`] merges the
+    /// result by id, as one undoable edit.
+    pub(super) fn import_from(&mut self) -> Task<Message> {
+        let path = self.import_path_draft.trim().to_owned();
         if path.is_empty() {
             self.import_status = SaveStatus::Error("enter a file path first".to_owned());
-            return;
+            return Task::none();
         }
-        if self.import_rx.is_some() {
-            return;
+        if matches!(self.import_status, SaveStatus::InProgress) {
+            return Task::none();
         }
-        let path = path.to_owned();
 
         log::debug!("importing from {path}");
-        let (tx, rx) = mpsc::channel();
-        self.import_rx = Some(rx);
         self.import_status = SaveStatus::InProgress;
-
-        std::thread::spawn(move || {
-            let result = if is_csv_path(Path::new(&path)) {
-                ItemMap::load_from_csv_file(&path)
-            } else {
-                ItemMap::load_from_file(&path)
-            };
-            let _ = tx.send(result);
-        });
+        Task::perform(
+            run_blocking(move || {
+                if is_csv_path(Path::new(&path)) {
+                    ItemMap::load_from_csv_file(&path)
+                } else {
+                    ItemMap::load_from_file(&path)
+                }
+                .map_err(|err| err.to_string())
+            }),
+            |result| {
+                Message::ImportFinished(
+                    result.unwrap_or_else(|| Err("import thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
     }
 
-    /// Copies `texture` (this frame's just-rendered, not-yet-presented
-    /// surface texture) off the GPU and writes it to `path` as a PNG —
-    /// "Save Screenshot" in the "Settings" panel. Must be called after
-    /// this frame's own render passes are submitted (so the copy sees
-    /// what was actually drawn) but before `render` presents `texture`'s
-    /// owning frame. Blocks (`Device::poll`) until the copy completes
-    /// and the buffer is mapped — a deliberate, one-off action, unlike
-    /// something run unconditionally every frame, so a brief stall here
-    /// is an acceptable trade for not needing a background-thread/
-    /// channel round trip the way the Ollama requests do.
-    fn capture_screenshot(
-        &mut self,
-        texture: &wgpu::Texture,
-        path: &str,
-    ) -> Result<usize, RendererError> {
-        if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
-            return Err(RendererError::Screenshot(
-                "this GPU/surface doesn't support reading back the rendered frame".to_owned(),
-            ));
+    pub(super) fn finish_import(&mut self, result: Result<ItemMap, String>) {
+        match result {
+            Ok(loaded) => {
+                let count = loaded.len();
+                merge_items(&mut self.items, &loaded);
+                log::debug!("imported {count} items");
+                self.import_status = SaveStatus::Success(count);
+            }
+            Err(err) => {
+                log::warn!("import failed: {err}");
+                self.import_status = SaveStatus::Error(err);
+            }
         }
+    }
 
-        // wgpu only knows how to interpret plain 8-bit-per-channel RGBA/
-        // BGRA as pixels for a buffer copy like this; a wide-gamut or
-        // HDR surface format (unusual, but not impossible depending on
-        // the adapter/OS) would need a different, format-aware readback
-        // path this doesn't attempt.
-        let swap_red_and_blue = match self.config.format {
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => true,
-            other => {
-                return Err(RendererError::Screenshot(format!(
-                    "screenshots aren't supported for the surface's current format ({other:?})"
-                )));
+    /// Asks Ollama for a whole new graph in the background — "Generate 3D
+    /// Graph".
+    pub(super) fn start_generation(&mut self) -> Task<Message> {
+        if self.generation_request.is_some() {
+            return Task::none();
+        }
+        let host = self.settings.ollama_host.trim().to_owned();
+        let model = self.settings.ollama_model.trim().to_owned();
+        let prompt = self.settings.graph_prompt.text().trim().to_owned();
+
+        log::debug!("starting generation: host={host:?} model={model:?}");
+        let id = self.next_request_id();
+        self.generation_request = Some(id);
+        self.generation_status = GenerationStatus::InProgress;
+        Task::perform(
+            run_blocking(move || {
+                ollama::generate_graph(&host, &model, &prompt).map_err(|err| err.to_string())
+            }),
+            move |result| {
+                Message::GenerationFinished(
+                    id,
+                    result
+                        .unwrap_or_else(|| Err("generation thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
+    }
+
+    pub(super) fn cancel_generation(&mut self) {
+        log::debug!("generation cancelled");
+        self.generation_request = None;
+        self.generation_status = GenerationStatus::Idle;
+    }
+
+    /// Applies a finished generation, unless it was cancelled (or
+    /// superseded) while running. Generated `links` name other items in
+    /// the same batch; every item's id is assigned first so they can be
+    /// resolved, and a name that matches nothing is dropped.
+    pub(super) fn finish_generation(
+        &mut self,
+        id: u64,
+        result: Result<Vec<GeneratedItem>, String>,
+    ) {
+        if self.generation_request != Some(id) {
+            return;
+        }
+        self.generation_request = None;
+
+        let generated = match result {
+            Ok(generated) => generated,
+            Err(err) => {
+                log::warn!("generation failed: {err}");
+                self.generation_status = GenerationStatus::Error(err);
+                return;
             }
         };
 
-        let (width, height) = (self.config.width, self.config.height);
-        let unpadded_bytes_per_row = width * 4;
-        let padding = unpadded_bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            - unpadded_bytes_per_row;
-        let padded_bytes_per_row = unpadded_bytes_per_row + padding;
-
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Screenshot Readback Buffer"),
-            size: u64::from(padded_bytes_per_row) * u64::from(height),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Screenshot Encoder"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        // wgpu queues submissions on one device in order, so this copy
-        // is guaranteed to see this same frame's just-submitted render
-        // passes even though it's a separate submission from theirs.
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = buffer.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| RendererError::Screenshot(err.to_string()))?;
-        rx.recv()
-            .map_err(|_| {
-                RendererError::Screenshot("screenshot buffer mapping never completed".to_owned())
-            })?
-            .map_err(|err| RendererError::Screenshot(err.to_string()))?;
-
-        let padded = slice
-            .get_mapped_range()
-            .map_err(|err| RendererError::Screenshot(err.to_string()))?;
-        let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
-        for row in 0..height {
-            let start = (row * padded_bytes_per_row) as usize;
-            let end = start + unpadded_bytes_per_row as usize;
-            pixels.extend_from_slice(&padded[start..end]);
+        let count = generated.len();
+        if self.settings.replace_existing {
+            self.items.clear();
+            self.selected_id = None;
+            self.compare_id = None;
+            self.clear_multi_selection();
         }
-        drop(padded);
-        buffer.unmap();
 
-        if swap_red_and_blue {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+        let assigned: Vec<(ItemId, GeneratedItem)> = generated
+            .into_iter()
+            .map(|generated_item| {
+                let id = ItemId::from(fresh_item_id(
+                    &self.items,
+                    &mut self.next_item_ordinal,
+                    "generated",
+                ));
+                (id, generated_item)
+            })
+            .collect();
+        let id_by_name: HashMap<&str, &ItemId> = assigned
+            .iter()
+            .map(|(id, generated_item)| (generated_item.name.as_str(), id))
+            .collect();
+
+        let mut new_items = Vec::with_capacity(assigned.len());
+        for (id, generated_item) in &assigned {
+            let mut item = generated_item.properties.iter().fold(
+                Item::new(
+                    id.clone(),
+                    generated_item.name.clone(),
+                    generated_item.tag.clone(),
+                    generated_item.position,
+                ),
+                |item, (key, value)| item.with_property(key.clone(), value.clone()),
+            );
+            for link_name in &generated_item.links {
+                if let Some(&target_id) = id_by_name.get(link_name.as_str())
+                    && target_id != id
+                {
+                    item.links_mut().push(target_id.clone());
+                }
             }
+            new_items.push(item);
         }
+        self.items.extend(new_items);
 
-        image::save_buffer_with_format(
-            path,
-            &pixels,
-            width,
-            height,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .map_err(|err| RendererError::Screenshot(err.to_string()))?;
-
-        Ok(pixels.len())
+        log::debug!("generation finished: {count} items");
+        self.generation_status = GenerationStatus::Success(count);
     }
 
-    /// Toggles the "Help" panel (keyboard shortcut reference) — the `H`
-    /// key, bound in `app.rs`.
+    /// Asks Ollama to fill in `suggest_property_key` on every item missing
+    /// it, in the background — "Suggest values".
+    pub(super) fn start_suggestion(&mut self) -> Task<Message> {
+        if self.suggestion_request.is_some() {
+            return Task::none();
+        }
+        let key = self.suggest_property_key.trim().to_owned();
+        let host = self.settings.ollama_host.trim().to_owned();
+        let model = self.settings.ollama_model.trim().to_owned();
+        let contexts: Vec<ollama::ItemContext> = self
+            .items
+            .iter()
+            .filter(|item| {
+                item.properties()
+                    .get(&key)
+                    .is_none_or(|value| value.is_empty())
+            })
+            .map(|item| ollama::ItemContext {
+                name: item.name().to_owned(),
+                tag: item.tag().to_owned(),
+                properties: item.properties().clone(),
+            })
+            .collect();
+
+        if contexts.is_empty() {
+            self.suggestion_status =
+                GenerationStatus::Error(format!("every item already has {key:?} set"));
+            return Task::none();
+        }
+
+        log::debug!(
+            "starting property suggestion: key={key:?} host={host:?} model={model:?} items={}",
+            contexts.len()
+        );
+        let id = self.next_request_id();
+        self.suggestion_request = Some(id);
+        self.suggestion_status = GenerationStatus::InProgress;
+        Task::perform(
+            run_blocking(move || {
+                ollama::suggest_property(&host, &model, &key, &contexts)
+                    .map(|suggestions| (key, suggestions))
+                    .map_err(|err| err.to_string())
+            }),
+            move |result| {
+                Message::SuggestionFinished(
+                    id,
+                    result
+                        .unwrap_or_else(|| Err("suggestion thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
+    }
+
+    pub(super) fn cancel_suggestion(&mut self) {
+        log::debug!("property suggestion cancelled");
+        self.suggestion_request = None;
+        self.suggestion_status = GenerationStatus::Idle;
+    }
+
+    /// Applies a finished suggestion to every item *still* missing the
+    /// key — one filled in by hand while the request ran is left alone.
+    pub(super) fn finish_suggestion(
+        &mut self,
+        id: u64,
+        result: Result<(String, Vec<ollama::PropertySuggestion>), String>,
+    ) {
+        if self.suggestion_request != Some(id) {
+            return;
+        }
+        self.suggestion_request = None;
+
+        let (key, suggestions) = match result {
+            Ok(result) => result,
+            Err(err) => {
+                log::warn!("property suggestion failed: {err}");
+                self.suggestion_status = GenerationStatus::Error(err);
+                return;
+            }
+        };
+
+        let requested = suggestions.len();
+        let mut applied = 0usize;
+        for suggestion in &suggestions {
+            for item in &mut self.items {
+                if item.name() == suggestion.item_name
+                    && item
+                        .properties()
+                        .get(&key)
+                        .is_none_or(|value| value.is_empty())
+                {
+                    item.properties_mut()
+                        .insert(key.clone(), suggestion.value.clone());
+                    applied += 1;
+                }
+            }
+        }
+        log::debug!("property suggestion finished: applied {applied} of {requested} for {key:?}");
+        self.suggestion_status = GenerationStatus::Success(applied);
+    }
+
+    /// Captures the window (panels included, as on screen) for "Save
+    /// Screenshot"; [`State::save_screenshot`] writes it once it arrives.
+    pub(super) fn request_screenshot(&mut self) -> Task<Message> {
+        if self.screenshot_path_draft.trim().is_empty() {
+            self.screenshot_status = SaveStatus::Error("enter a file path first".to_owned());
+            return Task::none();
+        }
+        if matches!(self.screenshot_status, SaveStatus::InProgress) {
+            return Task::none();
+        }
+        self.screenshot_status = SaveStatus::InProgress;
+        window::latest()
+            .and_then(window::screenshot)
+            .map(Message::ScreenshotCaptured)
+    }
+
+    /// Encodes `screenshot` as a PNG at `screenshot_path_draft`, in the
+    /// background.
+    pub(super) fn save_screenshot(&mut self, screenshot: window::Screenshot) -> Task<Message> {
+        let path = self.screenshot_path_draft.trim().to_owned();
+        Task::perform(
+            run_blocking(move || {
+                image::save_buffer_with_format(
+                    &path,
+                    &screenshot.rgba,
+                    screenshot.size.width,
+                    screenshot.size.height,
+                    image::ColorType::Rgba8,
+                    image::ImageFormat::Png,
+                )
+                .map(|()| screenshot.rgba.len())
+                .map_err(|err| format!("screenshot failed: {err}"))
+            }),
+            |result| {
+                Message::ScreenshotSaved(
+                    result
+                        .unwrap_or_else(|| Err("screenshot thread ended unexpectedly".to_owned())),
+                )
+            },
+        )
+    }
+
+    pub(super) fn finish_screenshot(&mut self, result: Result<usize, String>) {
+        self.screenshot_status = match result {
+            Ok(bytes) => {
+                log::debug!("saved screenshot ({bytes} bytes)");
+                SaveStatus::Success(bytes)
+            }
+            Err(err) => {
+                log::warn!("{err}");
+                SaveStatus::Error(err)
+            }
+        };
+    }
+
+    /// Toggles the "Help" panel — the `H` key.
     pub fn toggle_help(&mut self) {
         self.show_help = !self.show_help;
     }
 
-    /// Feeds `event` to egui so it tracks window/input state and the
-    /// interactive panels correctly. Returns whether egui claimed the
-    /// event, so callers can skip camera/pick handling when a click
-    /// landed on a panel instead of the 3D scene.
-    pub fn handle_egui_event(&mut self, event: &WindowEvent) -> bool {
-        self.egui_winit
-            .on_window_event(&self.window, event)
-            .consumed
-    }
-
-    /// Whether physical-pixel window coordinates `(x, y)` fall within
-    /// one of the floating UI panels as laid out on the last completed
-    /// frame. Used instead of `on_window_event`'s `consumed` flag to
-    /// gate starting a camera drag or a wheel-zoom: that flag reflects
-    /// `egui`'s pointer state as of the *previous* frame and was
-    /// observed reporting a press squarely inside the bare 3D view as
-    /// "consumed" — this checks known-accurate rects instead.
-    pub fn point_is_over_ui(&self, x: f32, y: f32) -> bool {
-        let pixels_per_point = self.egui_ctx.pixels_per_point();
-        let point = egui::pos2(x / pixels_per_point, y / pixels_per_point);
-        self.ui_panel_rects.iter().any(|rect| rect.contains(point))
-    }
-
-    /// Whether an egui text field currently has keyboard focus (editing
-    /// a region/axis label, or the add-item form) — used to stop our own
-    /// keyboard shortcuts (F/R/F11/WASD) from firing while typing.
-    pub fn wants_keyboard_input(&self) -> bool {
-        self.egui_ctx.egui_wants_keyboard_input()
-    }
-
-    /// Whether a smooth camera transition (see [`State::
-    /// start_camera_transition`]) is still in progress — `app.rs` keeps
-    /// requesting redraws while this is true, the same way it does for
-    /// continuous free-fly movement, since nothing else about a purely
-    /// time-driven animation would otherwise wake the (event-driven,
-    /// `ControlFlow::Wait`) event loop back up frame after frame until
-    /// it finishes.
+    /// Whether a smooth camera transition is still in progress — the app
+    /// keeps subscribing to animation frames while this is true.
     pub fn is_transitioning_camera(&self) -> bool {
         self.camera_transition.is_some()
     }
 
-    /// Whether egui explicitly asked for another frame during the pass
-    /// that just ran — `app.rs` keeps requesting redraws while this is
-    /// true, the same `ControlFlow::Wait` reasoning as [`State::
-    /// is_transitioning_camera`]. A real but narrow signal: egui requests
-    /// exactly one immediate repaint the instant something like a
-    /// collapsible panel's "▼"/"▶" is toggled (so the very next frame
-    /// reflects the click at all), but its open/closed height animation
-    /// itself (`Style::animation_time`) advances purely by *elapsed
-    /// wall-clock time* between calls into egui and never re-requests a
-    /// repaint on its own for the rest of that animation — egui's own
-    /// blanket "keep repainting while any widget's rect changes" option
-    /// (`repaint_on_widget_change`) exists for exactly this gap, but its
-    /// own docs recommend leaving it off ("may lead to endless repaints
-    /// for an unknown reason"). This method alone only ever buys that one
-    /// extra frame; see `app.rs`'s short fixed-duration "keep redrawing
-    /// after any egui interaction" window for what actually carries a
-    /// collapse animation through to visibly easing closed/open instead
-    /// of jumping most of the way there whenever the next unrelated event
-    /// happens to wake the loop back up.
-    pub fn egui_wants_repaint(&self) -> bool {
-        self.egui_ctx.has_requested_repaint()
+    /// Moves an in-progress camera transition forward to "now".
+    pub(super) fn advance_camera_transition(&mut self) {
+        if let Some(transition) = &self.camera_transition {
+            let (position, target, finished) = transition.sample(transition.started_at.elapsed());
+            self.camera.set_position(position);
+            self.camera.set_target(target);
+            if finished {
+                self.camera_transition = None;
+            }
+        }
+    }
+
+    /// Whether `item` passes every filter — the set that's drawn,
+    /// pickable, labeled, and listed.
+    pub(super) fn is_visible(&self, item: &Item) -> bool {
+        item_is_visible(
+            item,
+            self.filter,
+            &self.hidden_tags,
+            &self.hidden_property_values,
+            &self.search_query,
+        )
     }
 
     /// Starts a smooth camera move from wherever the camera currently is
@@ -2120,6 +1670,49 @@ impl State {
     pub fn look_camera(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
         self.camera_transition = None;
         self.camera.look(delta_yaw_deg, delta_pitch_deg);
+    }
+
+    /// Pans the orbit camera parallel to the view plane, scaled to the
+    /// current target distance so scene geometry tracks the cursor 1:1.
+    pub fn pan_camera(&mut self, dx_px: f32, dy_px: f32) {
+        self.camera_transition = None;
+        let distance = (self.camera.position() - self.camera.target())
+            .length()
+            .max(0.5);
+        let viewport_height = self.viewport.1.max(1.0);
+        let half_fov = (self.camera.fovy_deg() * 0.5).to_radians();
+        let world_per_px = (2.0 * distance * half_fov.tan()) / viewport_height;
+        self.camera.pan(-dx_px * world_per_px, dy_px * world_per_px);
+    }
+
+    /// Updates the Free-Fly mode HUD badge speed (`None` when in Orbit mode).
+    pub fn set_free_fly_hud(&mut self, fly_speed: Option<f32>) {
+        self.free_fly_hud = fly_speed;
+    }
+
+    /// Updates which visible item is under viewport-space `cursor`.
+    pub fn update_hover(&mut self, cursor: Option<(f32, f32)>) {
+        let hovered = cursor
+            .and_then(|(x, y)| self.pick_item_at(x, y))
+            .map(|item| item.id().clone());
+        if hovered != self.hovered_id {
+            self.hovered_id = hovered;
+            self.rebuild_highlight();
+        }
+    }
+
+    /// Clears selection/multi-selection, or closes Help if nothing is selected.
+    pub fn handle_escape(&mut self) {
+        if self.selected_id.is_some()
+            || self.compare_id.is_some()
+            || !self.multi_selected.is_empty()
+        {
+            self.selected_id = None;
+            self.compare_id = None;
+            self.clear_multi_selection();
+        } else if self.show_help {
+            self.show_help = false;
+        }
     }
 
     /// Moves the free-fly eye along its current facing.
@@ -2217,7 +1810,7 @@ impl State {
     /// Restores every filter captured in preset `index`, if present — the
     /// "Apply" button next to it in the "Search" panel. A no-op (not a
     /// panic) out of range. Composes with the same region-filter reframe
-    /// [`State::render`] already does for a manual filter change (see
+    /// `State::refresh` already does for a manual filter change (see
     /// `filter_hides_something_new`), since this just assigns `self.filter`
     /// like any other path there — applying a preset that hides something
     /// currently visible reframes the same way toggling it by hand would.
@@ -2299,6 +1892,11 @@ impl State {
         let aspect = self.camera.aspect();
         let bbox = bounding_box_of(positions)?;
         let destination = Camera::framing(aspect, bbox);
+        let radius = bbox.radius();
+        let dist = (destination.position() - destination.target()).length();
+        let zfar = (dist + radius * 2.0).max(10_000.0) * 1.1;
+        let znear = (dist * 1e-4).clamp(1e-3, 0.1);
+        self.camera.set_clip_planes(znear, zfar);
         self.start_camera_transition(destination.position(), destination.target());
         Some(())
     }
@@ -2308,7 +1906,7 @@ impl State {
     /// tag visibility toggles — picking never selects something
     /// that isn't actually drawn.
     fn pick_item_at(&self, x: f32, y: f32) -> Option<&Item> {
-        let viewport = (self.size.width as f32, self.size.height as f32);
+        let viewport = self.viewport;
         let (origin, direction) = self.camera.screen_ray(x, y, viewport);
 
         self.items
@@ -2324,8 +1922,21 @@ impl State {
             })
             .filter_map(|item| {
                 let center = Vec3::from(item.position().as_array());
-                ray_sphere_hit(origin, direction, center, PICK_RADIUS * self.cube_scale)
-                    .map(|t| (t, item))
+                let size_scale = self
+                    .cached_size_by_scales
+                    .as_ref()
+                    .and_then(|(key, scales)| {
+                        item.properties().get(key).and_then(|v| scales.get(v))
+                    })
+                    .copied()
+                    .unwrap_or(1.0);
+                ray_sphere_hit(
+                    origin,
+                    direction,
+                    center,
+                    PICK_RADIUS * self.cube_scale * size_scale,
+                )
+                .map(|t| (t, item))
             })
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
             .map(|(_, item)| item)
@@ -2377,6 +1988,9 @@ impl State {
     /// item itself. A no-op with nothing selected.
     pub fn delete_selected(&mut self) {
         let Some(id) = self.selected_id.take() else {
+            if !self.multi_selected.is_empty() {
+                self.delete_multi_selected();
+            }
             return;
         };
         let Some(index) = self.items.iter().position(|item| item.id() == &id) else {
@@ -2384,6 +1998,13 @@ impl State {
         };
 
         let removed = self.items.remove(index);
+        if self.compare_id.as_ref() == Some(&id) {
+            self.compare_id = None;
+        }
+        self.multi_selected.remove(&id);
+        if self.multi_select_anchor.as_ref() == Some(&id) {
+            self.multi_select_anchor = None;
+        }
         log::debug!(
             "deleted item {:?}, {} remain",
             removed.id(),
@@ -2589,9 +2210,13 @@ impl State {
             return;
         };
 
+        if (start.0 - end.0).hypot(start.1 - end.1) < 4.0 {
+            return;
+        }
+
         let min = (start.0.min(end.0), start.1.min(end.1));
         let max = (start.0.max(end.0), start.1.max(end.1));
-        let viewport = (self.size.width as f32, self.size.height as f32);
+        let viewport = self.viewport;
 
         let candidates = self
             .items
@@ -2644,6 +2269,7 @@ impl State {
         ) {
             log::debug!("undo: {} -> {} items", self.items.len(), previous.len());
             self.items = previous;
+            self.history_jumped = true;
         }
     }
 
@@ -2658,6 +2284,7 @@ impl State {
         ) {
             log::debug!("redo: {} -> {} items", self.items.len(), next.len());
             self.items = next;
+            self.history_jumped = true;
         }
     }
 
@@ -2692,7 +2319,7 @@ impl State {
         // Sorted for a stable, predictable cycling order — `self.items`'
         // own order isn't meaningful (it starts out populated from a
         // `HashMap`; see `ItemMap`'s doc comments).
-        let mut visible: Vec<ItemId> = self
+        let mut visible: Vec<(String, ItemId)> = self
             .items
             .iter()
             .filter(|item| {
@@ -2704,9 +2331,10 @@ impl State {
                     &self.search_query,
                 )
             })
-            .map(|item| item.id().clone())
+            .map(|item| (item.name().to_owned(), item.id().clone()))
             .collect();
-        visible.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        visible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+        let visible: Vec<ItemId> = visible.into_iter().map(|(_, id)| id).collect();
 
         if let Some(next_id) = next_selection(&visible, self.selected_id.as_ref(), forward) {
             let next_id = next_id.clone();
@@ -2739,8 +2367,16 @@ impl State {
             direction
         };
 
+        let item_scale = self
+            .cached_size_by_scales
+            .as_ref()
+            .and_then(|(key, scales)| item.properties().get(key).and_then(|v| scales.get(v)))
+            .copied()
+            .unwrap_or(1.0);
+        let focus_dist = FOCUS_DISTANCE * (self.cube_scale * item_scale).max(0.6);
+
         log::debug!("focusing camera on {id:?}");
-        self.start_camera_transition(target + direction * FOCUS_DISTANCE, target);
+        self.start_camera_transition(target + direction * focus_dist, target);
     }
 
     fn build_highlight_lines(
@@ -2750,479 +2386,7 @@ impl State {
         let mut lines = Vec::new();
         let base_half_extent = HIGHLIGHT_HALF_EXTENT * self.cube_scale;
 
-        let find = |id: &ItemId| self.items.iter().find(|item| item.id() == id);
-        // Matches each highlighted item's own rendered size (see
-        // `geometry::build_visible_instances`'s `scale`), so the
-        // wireframe reads as an outline of the actual cube rather than
-        // visibly mismatching it whenever "Scale boxes by" is active.
-        let half_extent_for = |item: &Item| -> f32 {
-            let scale = size_by
-                .and_then(|(key, scales)| item.properties().get(key).and_then(|v| scales.get(v)))
-                .copied()
-                .unwrap_or(1.0);
-            base_half_extent * scale
-        };
-
-        if let Some(item) = self.selected_id.as_ref().and_then(find) {
-            lines.extend(cube_wireframe(
-                item.position().as_array(),
-                half_extent_for(item),
-                [1.0, 1.0, 1.0],
-            ));
-        }
-        if let Some(item) = self.compare_id.as_ref().and_then(find) {
-            lines.extend(cube_wireframe(
-                item.position().as_array(),
-                half_extent_for(item),
-                [1.0, 0.85, 0.2],
-            ));
-        }
-        for id in &self.multi_selected {
-            if let Some(item) = find(id) {
-                lines.extend(cube_wireframe(
-                    item.position().as_array(),
-                    half_extent_for(item),
-                    [0.3, 0.7, 1.0],
-                ));
-            }
-        }
-
-        lines
-    }
-
-    fn acquire_frame(&mut self) -> Result<Option<wgpu::SurfaceTexture>, RendererError> {
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Ok(Some(frame)),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                // Logged because a driver/compositor that keeps reporting
-                // Lost/Outdated on every reconfigure attempt is exactly
-                // what a "renders nothing new, but the app is still alive"
-                // freeze would look like from in here.
-                log::warn!(
-                    "surface texture lost/outdated; reconfiguring at {}x{}",
-                    self.config.width,
-                    self.config.height
-                );
-                self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
-                Ok(None)
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                log::warn!("surface texture acquisition timed out");
-                self.window.request_redraw();
-                Ok(None)
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
-            wgpu::CurrentSurfaceTexture::Validation => Err(RendererError::SurfaceValidationFailed),
-        }
-    }
-
-    fn render_items(
-        &self,
-        color_view: &wgpu::TextureView,
-        resolve_target: Option<&wgpu::TextureView>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Item Pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(self.clear_color),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&self.item_pipeline);
-        pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        pass.set_vertex_buffer(0, self.item_vertex_buffer.slice(..));
-        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-        pass.set_index_buffer(self.item_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..self.index_count, 0, 0..self.instance_count);
-    }
-
-    /// Draws the static compass rose and, if anything is selected, the
-    /// dynamic highlight wireframe(s) — as a second pass over the same
-    /// color/depth targets so lines are correctly occluded by item cubes.
-    fn render_lines(
-        &self,
-        color_view: &wgpu::TextureView,
-        resolve_target: Option<&wgpu::TextureView>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Line Pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&self.line_pipeline);
-        pass.set_bind_group(0, &self.camera_bind_group, &[]);
-
-        if self.show_compass {
-            pass.set_vertex_buffer(0, self.compass_buffer.slice(..));
-            pass.draw(0..self.compass_count, 0..1);
-        }
-
-        if self.show_connections && self.connection_count > 0 {
-            pass.set_vertex_buffer(0, self.connection_buffer.slice(..));
-            pass.draw(0..self.connection_count, 0..1);
-        }
-
-        if self.group_count > 0 {
-            pass.set_vertex_buffer(0, self.group_buffer.slice(..));
-            pass.draw(0..self.group_count, 0..1);
-        }
-
-        if self.highlight_count > 0 {
-            pass.set_vertex_buffer(0, self.highlight_buffer.slice(..));
-            pass.draw(0..self.highlight_count, 0..1);
-        }
-    }
-
-    /// Renders a frame: runs the egui overlay logic first (so a filter
-    /// checkbox or legend click this frame is reflected in which items
-    /// draw), then the 3D item/line passes, then paints the overlay on
-    /// top. Returns `Ok(())` on success or on a transient surface
-    /// condition, which requests its own redraw instead of dropping the
-    /// frame silently.
-    pub fn render(&mut self) -> Result<(), RendererError> {
-        let Some(frame) = self.acquire_frame()? else {
-            return Ok(());
-        };
-
-        let surface_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Captured before anything this frame can touch `self.items`, so
-        // a finished background generation (below) is its own distinct,
-        // undoable step — separate from `items_before_edits` further
-        // down, which covers everything the rest of the frame changes.
-        let items_before_generation = self.items.clone();
-
-        // Non-blocking: picks up a finished background generation (see
-        // `ollama::generate_graph`) if there is one, before anything
-        // below needs `&mut self.items`. `try_recv` never waits, so this
-        // costs nothing on the many frames where nothing's pending.
-        if let Some(rx) = &self.generation_rx {
-            match rx.try_recv() {
-                Ok(Ok(generated)) => {
-                    let count = generated.len();
-                    if self.settings.replace_existing {
-                        self.items.clear();
-                        self.selected_id = None;
-                        self.compare_id = None;
-                    }
-
-                    // Two passes: every generated item needs its fresh id
-                    // decided *before* any `links` (which the model wrote
-                    // as plain `name`s — it has no id-generation state of
-                    // its own) can be resolved to one. Safe to compute
-                    // every id up front without pushing each into
-                    // `self.items` in between — `fresh_item_id`'s
-                    // monotonic counter already guarantees two calls in
-                    // the same pass can never collide with each other,
-                    // only with something already in `self.items`, which
-                    // is checked regardless of push order.
-                    let assigned: Vec<(ItemId, GeneratedItem)> = generated
-                        .into_iter()
-                        .map(|generated_item| {
-                            let id = ItemId::from(fresh_item_id(
-                                &self.items,
-                                &mut self.next_item_ordinal,
-                                "generated",
-                            ));
-                            (id, generated_item)
-                        })
-                        .collect();
-                    let id_by_name: HashMap<&str, &ItemId> = assigned
-                        .iter()
-                        .map(|(id, generated_item)| (generated_item.name.as_str(), id))
-                        .collect();
-
-                    for (id, generated_item) in &assigned {
-                        let mut item = generated_item.properties.iter().fold(
-                            Item::new(
-                                id.clone(),
-                                generated_item.name.clone(),
-                                generated_item.tag.clone(),
-                                generated_item.position,
-                            ),
-                            |item, (key, value)| item.with_property(key.clone(), value.clone()),
-                        );
-                        // A link name the model invented, misspelled, or
-                        // that just isn't anywhere else in this same
-                        // batch resolves to nothing and is silently
-                        // dropped — same tolerance `parse_graph_response`
-                        // already applies to a malformed item as a whole.
-                        for link_name in &generated_item.links {
-                            if let Some(&target_id) = id_by_name.get(link_name.as_str())
-                                && target_id != id
-                            {
-                                item.links_mut().push(target_id.clone());
-                            }
-                        }
-                        self.items.push(item);
-                    }
-
-                    log::debug!("generation finished: {count} items");
-                    self.generation_status = GenerationStatus::Success(count);
-                    self.generation_rx = None;
-                }
-                Ok(Err(err)) => {
-                    log::warn!("generation failed: {err}");
-                    self.generation_status = GenerationStatus::Error(err.to_string());
-                    self.generation_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.generation_status =
-                        GenerationStatus::Error("generation thread ended unexpectedly".to_owned());
-                    self.generation_rx = None;
-                }
-            }
-        }
-
-        // Same non-blocking poll as the generation handling just above,
-        // and folded into the same `items_before_generation`/
-        // `record_undo_step` pair below — the two background jobs are
-        // independent (nothing stops both running, and finishing, in the
-        // same frame), and combining them into one undo step on the rare
-        // occasion that happens is harmless, cheaper than a third
-        // before/after diff pass just to keep that edge case separate.
-        if let Some(rx) = &self.suggestion_rx {
-            match rx.try_recv() {
-                Ok(Ok((key, suggestions))) => {
-                    let requested = suggestions.len();
-                    let mut applied = 0usize;
-                    for suggestion in &suggestions {
-                        for item in &mut self.items {
-                            // Re-checks "is this still missing a value"
-                            // at apply time, not just at request time —
-                            // a property the user filled in by hand while
-                            // the request was in flight shouldn't be
-                            // silently overwritten by a suggestion for
-                            // what was, when it was asked for, a blank.
-                            if item.name() == suggestion.item_name
-                                && item
-                                    .properties()
-                                    .get(&key)
-                                    .is_none_or(|value| value.is_empty())
-                            {
-                                item.properties_mut()
-                                    .insert(key.clone(), suggestion.value.clone());
-                                applied += 1;
-                            }
-                        }
-                    }
-                    log::debug!(
-                        "property suggestion finished: applied {applied} of {requested} for {key:?}"
-                    );
-                    self.suggestion_status = GenerationStatus::Success(applied);
-                    self.suggestion_rx = None;
-                }
-                Ok(Err(err)) => {
-                    log::warn!("property suggestion failed: {err}");
-                    self.suggestion_status = GenerationStatus::Error(err.to_string());
-                    self.suggestion_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.suggestion_status =
-                        GenerationStatus::Error("suggestion thread ended unexpectedly".to_owned());
-                    self.suggestion_rx = None;
-                }
-            }
-        }
-
-        // Same non-blocking poll as generation/suggestion above, and
-        // folded into the same undo step for the same reason: an import
-        // only ever *merges* (see `merge_items`), applied here rather
-        // than in `State::import_from` itself so the background thread
-        // only ever does the (I/O-bound) load, never touches `self.items`
-        // directly from off the render thread.
-        if let Some(rx) = &self.import_rx {
-            match rx.try_recv() {
-                Ok(Ok(loaded)) => {
-                    let count = loaded.len();
-                    merge_items(&mut self.items, &loaded);
-                    log::debug!("imported {count} items");
-                    self.import_status = SaveStatus::Success(count);
-                    self.import_rx = None;
-                }
-                Ok(Err(err)) => {
-                    log::warn!("import failed: {err}");
-                    self.import_status = SaveStatus::Error(err.to_string());
-                    self.import_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.import_status =
-                        SaveStatus::Error("import thread ended unexpectedly".to_owned());
-                    self.import_rx = None;
-                }
-            }
-        }
-
-        record_undo_step(
-            &mut self.undo_stack,
-            &mut self.redo_stack,
-            items_before_generation,
-            &self.items,
-        );
-
-        // Save/export don't touch `self.items`, so — unlike import just
-        // above — they don't need to share `items_before_generation`'s
-        // undo-step baseline; polled here anyway, right alongside every
-        // other background job, for locality.
-        if let Some(rx) = &self.save_rx {
-            match rx.try_recv() {
-                Ok(Ok(count)) => {
-                    log::debug!("saved {count} items");
-                    self.save_status = SaveStatus::Success(count);
-                    self.save_rx = None;
-                }
-                Ok(Err(err)) => {
-                    log::warn!("save failed: {err}");
-                    self.save_status = SaveStatus::Error(err.to_string());
-                    self.save_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.save_status =
-                        SaveStatus::Error("save thread ended unexpectedly".to_owned());
-                    self.save_rx = None;
-                }
-            }
-        }
-        if let Some(rx) = &self.export_rx {
-            match rx.try_recv() {
-                Ok(Ok(count)) => {
-                    log::debug!("exported {count} items");
-                    self.export_status = SaveStatus::Success(count);
-                    self.export_rx = None;
-                }
-                Ok(Err(err)) => {
-                    log::warn!("export failed: {err}");
-                    self.export_status = SaveStatus::Error(err.to_string());
-                    self.export_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.export_status =
-                        SaveStatus::Error("export thread ended unexpectedly".to_owned());
-                    self.export_rx = None;
-                }
-            }
-        }
-
-        // Advances an in-progress camera transition (see `State::
-        // start_camera_transition`) by however much wall-clock time has
-        // actually passed — before anything
-        // below reads `self.camera` (picking aside, which only ever
-        // happens from a click outside `render` — see `pick_and_select`),
-        // so the compass labels and 3D pass painted later this same
-        // frame reflect exactly where the interpolation landed just now,
-        // not a frame-stale position.
-        if let Some(transition) = &self.camera_transition {
-            let (position, target, finished) = transition.sample(transition.started_at.elapsed());
-            self.camera.set_position(position);
-            self.camera.set_target(target);
-            if finished {
-                self.camera_transition = None;
-            }
-        }
-
-        let viewport_size = (self.config.width as f32, self.config.height as f32);
-        let mut clear_selection = false;
-        let mut delete_requested = false;
-        let mut list_selection_requested: Option<(ItemId, bool)> = None;
-        let mut bookmark_save_clicked = false;
-        let mut bookmark_goto_requested: Option<usize> = None;
-        let mut bookmark_remove_requested: Option<usize> = None;
-        let mut filter_preset_save_clicked = false;
-        let mut filter_preset_apply_requested: Option<usize> = None;
-        let mut filter_preset_remove_requested: Option<usize> = None;
-        let mut focus_requested = false;
-        let mut color_override_requested: Option<(String, [f32; 3])> = None;
-        let mut color_reset_requested: Option<String> = None;
-        let mut property_color_override_requested: Option<(String, String, [f32; 3])> = None;
-        let mut property_color_reset_requested: Option<(String, String)> = None;
-        let mut property_rename_requested: Option<(String, String, String)> = None;
-        let mut property_key_rename_requested: Option<(String, String)> = None;
-        let mut bucket_hidden_requested: Option<(String, (f64, f64), bool)> = None;
-        let mut bucket_count_requested: Option<(String, usize)> = None;
-        let mut gradient_style_requested: Option<(String, GradientStyle)> = None;
-        let mut gradient_reset_requested: Option<String> = None;
-
-        // Computed before `inspector_target` (which may hand out a
-        // mutable borrow of one specific item) rather than passing
-        // `&self.items` alongside it: the borrow checker won't allow
-        // both a `&mut` into one element and a `&` over the whole `Vec`
-        // at once, so the legend gets just the per-tag counts it
-        // actually needs instead of the full item list. Counts every
-        // item, not just currently-visible ones — see `RegionCounts`'
-        // doc comment for the same reasoning applied to `region_counts`
-        // below.
-        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for item in &self.items {
-            *tag_counts.entry(item.tag().to_owned()).or_insert(0) += 1;
-        }
-
-        let region_counts = region_counts_for(&self.items);
-
-        // "History" panel labels — same borrow-checker reasoning as
-        // `tag_counts` above (computed before `inspector_target`'s
-        // mutable borrow), and cheap enough to just build unconditionally
-        // every frame like everything else here: bounded by
-        // `MAX_UNDO_STEPS` regardless of session length.
-        let undo_labels = undo_history_labels(&self.undo_stack, &self.items);
-        let redo_labels = redo_history_labels(&self.redo_stack, &self.items);
-
-        // Same borrow-checker reasoning as `tag_counts` above: an
-        // owned snapshot (not `&Item` references, which would keep
-        // borrowing `self.items` for as long as this `Vec` is alive) of
-        // every item currently passing the region/tag/search
-        // filters, for the "Items" list panel — the same set that's
-        // drawn, pickable, and labeled (see `geometry::item_is_visible`).
-        // Sorted by name so the list is actually browsable by eye —
-        // `self.items`' own order isn't meaningful (see
-        // `next_selection`'s doc comment).
-        let mut visible_items: Vec<(ItemId, String, String)> = self
+        let visible_by_id: HashMap<&ItemId, &Item> = self
             .items
             .iter()
             .filter(|item| {
@@ -3234,204 +2398,149 @@ impl State {
                     &self.search_query,
                 )
             })
-            .map(|item| {
-                (
-                    item.id().clone(),
-                    item.name().to_owned(),
-                    item.tag().to_owned(),
-                )
-            })
-            .collect();
-        visible_items.sort_by(|a, b| a.1.cmp(&b.1));
-
-        // The "Items" list's actual on-screen order, for resolving a
-        // Ctrl+Shift+click range-select against — see
-        // `State::multi_select_range`.
-        let visible_order: Vec<ItemId> =
-            visible_items.iter().map(|(id, _, _)| id.clone()).collect();
-
-        // Computed here rather than inline in the `draw_panels` call
-        // below, for the same borrow-checker reason as `tags`
-        // above: that call already holds a `&mut Item` (via
-        // `inspector_target`) borrowed from `self.items`, which a
-        // `self.items.len()` read passed alongside it would conflict
-        // with.
-        let total_item_count = self.items.len();
-
-        // How many items are currently missing the drafted "Suggest a
-        // property" key — same borrow-checker reasoning as
-        // `total_item_count` just above, so the "Suggest" section can
-        // show it live as the user types a key, without waiting for a
-        // click to find out there's nothing to do. `None` for a blank
-        // draft, since "how many items are missing \"\"" isn't a
-        // meaningful question.
-        let suggest_missing_count = (!self.suggest_property_key.trim().is_empty()).then(|| {
-            let key = self.suggest_property_key.trim();
-            self.items
-                .iter()
-                .filter(|item| {
-                    item.properties()
-                        .get(key)
-                        .is_none_or(|value| value.is_empty())
-                })
-                .count()
-        });
-
-        // Every item's id + name (not just the currently-visible ones —
-        // a link to something temporarily filtered out is still a
-        // perfectly sensible connection to have, or to add), sorted by
-        // name, for the Inspector editor's "Connections" picker. Same
-        // borrow-checker reasoning as `tag_counts`/`total_item_count`
-        // above.
-        let mut all_items_for_links: Vec<(ItemId, String)> = self
-            .items
-            .iter()
-            .map(|item| (item.id().clone(), item.name().to_owned()))
-            .collect();
-        all_items_for_links.sort_by(|a, b| a.1.cmp(&b.1));
-
-        let bookmark_names: Vec<String> = self
-            .bookmarks
-            .iter()
-            .map(|bookmark| bookmark.name.clone())
-            .collect();
-        let filter_preset_names: Vec<String> = self
-            .filter_presets
-            .iter()
-            .map(|preset| preset.name.clone())
+            .map(|item| (item.id(), item))
             .collect();
 
-        let filter_before = self.filter;
-        let cube_scale_before = self.cube_scale;
-        let mut item_submitted = false;
-        let mut remove_property_key: Option<String> = None;
-
-        let raw_input = self.egui_winit.take_egui_input(&self.window);
-        self.egui_ctx.begin_pass(raw_input);
-
-        // Applied here, right at the start of the pass, so every panel
-        // drawn *this* frame already reflects whatever "Dark mode" was
-        // left at by the end of the previous one — the "Settings"
-        // checkbox that flips `dark_mode` itself only takes effect
-        // starting the frame *after* it's clicked, same one-frame lag
-        // every other toggle here has between being set mid-frame and
-        // being read at the next frame's start.
-        self.egui_ctx.set_visuals(if self.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        });
-
-        // `modifiers.command` is egui's cross-platform "the OS's primary
-        // shortcut modifier" — Cmd on macOS, Ctrl elsewhere — so this
-        // fires on Ctrl+S/Cmd+S regardless of host platform, matching
-        // the equivalent "Save" button (see `ui::draw_settings`) that's
-        // shown alongside it. Checked here rather than in `app.rs`
-        // (unlike F/R/F11, which winit sees directly) since egui already
-        // tracks modifier state cleanly from the events fed to it above.
-        if self
-            .egui_ctx
-            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))
-        {
-            self.save_to_disk();
-        }
-        // Same rationale, for `Ctrl+Z`/`Ctrl+Shift+Z` — checked (and
-        // applied) here, *before* `items_before_edits` is captured below,
-        // so undo/redo's own item-list swap is never itself mistaken for
-        // "an edit that happened this frame" by the diff at the bottom
-        // of this function (which would otherwise immediately push right
-        // back what undo/redo just popped, and wipe the stack redo/undo
-        // just populated).
-        if self
-            .egui_ctx
-            .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z))
-        {
-            self.undo();
-        }
-        if self.egui_ctx.input(|i| {
-            i.modifiers.command
-                && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
-                    || i.key_pressed(egui::Key::Y))
-        }) {
-            self.redo();
-        }
-        // `Ctrl+A` — unlike Ctrl+S/Z/Shift+Z above, this *is* gated on no
-        // text field having focus: egui's own `TextEdit` widgets already
-        // bind `Ctrl+A` to "select all text", and both would otherwise
-        // fire on the exact same keystroke — silently multi-selecting
-        // every visible item while, say, renaming a tag or typing a
-        // property value, which would be a confusing surprise rather
-        // than a useful shortcut.
-        if !self.wants_keyboard_input()
-            && self
-                .egui_ctx
-                .input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
-        {
-            self.select_all_visible(&visible_order);
-        }
-        // `Ctrl+D` duplicates the current selection — mirrors the
-        // "Duplicate" button in the (single-item) Inspector (see
-        // `duplicate_requested`'s handling below). Same text-field
-        // gating as `Ctrl+A` just above, so renaming something whose
-        // draft happens to contain a "d" character (or any other field)
-        // never accidentally duplicates the selected item.
-        let duplicate_shortcut_pressed = !self.wants_keyboard_input()
-            && self
-                .egui_ctx
-                .input(|i| i.modifiers.command && i.key_pressed(egui::Key::D));
-
-        // Captured *after* undo/redo (see above), so this is the correct
-        // baseline for "did the rest of this frame change anything" —
-        // compared against `self.items` again near the end of this
-        // function. Covers the property-key backfill just below, every
-        // `draw_panels`-driven edit, and the various `*_requested`
-        // handling blocks that follow it.
-        let mut items_before_edits = self.items.clone();
-
-        // Property keys are a schema shared by every item, not private
-        // to whichever one happened to be given a key first — so before
-        // anything else, backfill every item with an empty value for
-        // any key *some other* item already has (see
-        // `backfill_property_keys`). Cheap (a handful of keys across a
-        // modest item count) enough to just do unconditionally every
-        // frame, same as the instance/compass/highlight buffers below.
-        // Computed (and applied) before `inspector_target` for the same
-        // borrow-checker reason as `tag_counts` above. Run again
-        // further down, after `draw_panels` and the `*_requested`
-        // handling blocks that follow it, in case one of those just
-        // introduced a key that didn't exist yet when this pass ran —
-        // see that call's own comment.
-        let all_property_keys = backfill_property_keys(&mut self.items);
-
-        // The data behind the "Properties" panel (see
-        // `ui::draw_property_filters`) — the same shape `tag_counts`
-        // is for the built-in Tag field, one level deeper: every
-        // property key mapped to its own distinct values and how many
-        // items currently hold each. Computed after the backfill above
-        // so a key some items don't set explicitly still shows its
-        // (possibly empty-string) value consistently across all of them.
-        let property_value_counts: BTreeMap<String, BTreeMap<String, usize>> = {
-            let mut counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-            for item in &self.items {
-                for (key, value) in item.properties() {
-                    *counts
-                        .entry(key.clone())
-                        .or_default()
-                        .entry(value.clone())
-                        .or_default() += 1;
-                }
-            }
-            counts
+        let half_extent_for = |item: &Item| -> f32 {
+            let scale = size_by
+                .and_then(|(key, scales)| item.properties().get(key).and_then(|v| scales.get(v)))
+                .copied()
+                .unwrap_or(1.0);
+            base_half_extent * scale
         };
 
-        // Numeric properties (every non-empty value parses as a plain
-        // number, e.g. `loc`) get bucketed into ranges instead of
-        // showing one row per exact value — see `numeric_buckets_for`.
-        // Computed once here and reused both for the "Properties"
-        // panel's numeric rows and to translate a bucket-level
-        // show/hide toggle into the same per-exact-value hiding every
-        // other property uses (right below), so nothing downstream of
-        // this point needs to know buckets exist at all.
+        let mut seen: HashSet<&ItemId> = HashSet::new();
+        let primary_color = if self.dark_mode {
+            [0.98, 0.98, 1.0]
+        } else {
+            [0.12, 0.14, 0.18]
+        };
+        let compare_color = if self.dark_mode {
+            [1.0, 0.85, 0.2]
+        } else {
+            [0.85, 0.55, 0.05]
+        };
+        let multi_color = if self.dark_mode {
+            [0.25, 0.65, 1.0]
+        } else {
+            [0.15, 0.45, 0.85]
+        };
+        let hover_color = if self.dark_mode {
+            [0.65, 0.72, 0.82]
+        } else {
+            [0.38, 0.44, 0.52]
+        };
+
+        if let Some(id) = self.selected_id.as_ref()
+            && let Some(&item) = visible_by_id.get(id)
+        {
+            seen.insert(item.id());
+            lines.extend(cube_wireframe(
+                item.position().as_array(),
+                half_extent_for(item),
+                primary_color,
+            ));
+        }
+        if let Some(id) = self.compare_id.as_ref()
+            && !seen.contains(id)
+            && let Some(&item) = visible_by_id.get(id)
+        {
+            seen.insert(item.id());
+            lines.extend(cube_wireframe(
+                item.position().as_array(),
+                half_extent_for(item),
+                compare_color,
+            ));
+        }
+        for id in &self.multi_selected {
+            if !seen.contains(id)
+                && let Some(&item) = visible_by_id.get(id)
+            {
+                seen.insert(item.id());
+                lines.extend(cube_wireframe(
+                    item.position().as_array(),
+                    half_extent_for(item),
+                    multi_color,
+                ));
+            }
+        }
+        if let Some(id) = self.hovered_id.as_ref()
+            && !seen.contains(id)
+            && let Some(&item) = visible_by_id.get(id)
+        {
+            lines.extend(cube_wireframe(
+                item.position().as_array(),
+                half_extent_for(item) * 0.96,
+                hover_color,
+            ));
+        }
+
+        lines
+    }
+
+    /// Snapshot to take before handling a message that may edit items or
+    /// filters; hand it back to [`State::finish_change`] afterwards.
+    pub(super) fn begin_change(&self) -> ChangeBaseline {
+        ChangeBaseline {
+            items: self.items.clone(),
+            filter: self.filter,
+        }
+    }
+
+    /// Finishes one handled message: backfills shared property keys,
+    /// records an undo step if the items changed (unless undo/redo itself
+    /// did the changing), reframes the camera if a region was newly
+    /// hidden, then rebuilds everything derived.
+    pub(super) fn finish_change(&mut self, baseline: ChangeBaseline) {
+        // Property keys are a schema shared by every item: an edit that
+        // introduced one (the Inspector's "Add property", an import) is
+        // propagated here, inside the same undo step as the edit itself.
+        backfill_property_keys(&mut self.items);
+
+        if self.items != baseline.items {
+            self.compass_reach = compass_reach_for(&self.items);
+        }
+        if !std::mem::take(&mut self.history_jumped) {
+            record_undo_step(
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                baseline.items,
+                &self.items,
+            );
+        }
+
+        // Filtering *down* to a region should feel like zooming into it;
+        // unhiding alone deliberately doesn't (see
+        // `filter_hides_something_new`).
+        if filter_hides_something_new(baseline.filter, self.filter) {
+            log::debug!(
+                "region filter hid something: {:?} -> reframing",
+                self.filter
+            );
+            self.reset_camera();
+        }
+
+        self.refresh();
+    }
+
+    /// Recomputes [`Derived`] and the scene geometry from the current
+    /// items and filters, pruning per-key state that no longer applies.
+    pub(super) fn refresh(&mut self) {
+        let all_property_keys = backfill_property_keys(&mut self.items);
+
+        let mut property_value_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+        for item in &self.items {
+            for (key, value) in item.properties() {
+                *property_value_counts
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(value.clone())
+                    .or_default() += 1;
+            }
+        }
+
+        // Numeric properties (every non-empty value a plain number) get
+        // range buckets instead of one row per value.
         let numeric_property_buckets: BTreeMap<String, Vec<NumericBucket>> = property_value_counts
             .iter()
             .filter_map(|(key, values)| {
@@ -3444,13 +2553,6 @@ impl State {
                     .map(|buckets| (key.clone(), buckets))
             })
             .collect();
-
-        // The "Stats" panel's per-numeric-property average — computed
-        // once here (from the same `property_value_counts` numeric
-        // buckets are, restricted to the same numeric keys) rather than
-        // in `ui::draw_stats` itself, same reasoning as every other
-        // heavier computation in this file staying out of the purely
-        // presentational `ui` module.
         let numeric_averages: BTreeMap<String, f64> = numeric_property_buckets
             .keys()
             .filter_map(|key| {
@@ -3459,11 +2561,8 @@ impl State {
             })
             .collect();
 
-        // Drops hidden-bucket state for a property that's no longer
-        // numeric (or no longer exists) — same staleness reasoning as
-        // `tag_name_drafts.retain` above: a stale bucket index
-        // would otherwise silently apply to whatever range that index
-        // happens to mean if the property becomes numeric again later.
+        // Bucket state for a property that's no longer numeric would
+        // otherwise silently reattach if it became numeric again later.
         self.hidden_numeric_buckets
             .retain(|key, _| numeric_property_buckets.contains_key(key));
         self.numeric_bucket_counts
@@ -3471,14 +2570,8 @@ impl State {
         self.gradient_styles
             .retain(|key, _| numeric_property_buckets.contains_key(key));
 
-        // Syncs each numeric property's hidden buckets into
-        // `hidden_property_values` — the same per-exact-value hiding
-        // mechanism a categorical property's rows edit directly, one
-        // value at a time (see `ui::draw_property_filters`), just
-        // computed here from bucket indices instead. Every filtering
-        // call site downstream (`geometry::item_is_visible` and
-        // friends) only ever reads `hidden_property_values`, so none of
-        // them need to know numeric buckets exist.
+        // Expands hidden buckets into the per-value hiding every
+        // visibility check already reads.
         for (key, buckets) in &numeric_property_buckets {
             let hidden_bounds = self.hidden_numeric_buckets.get(key);
             let hidden_values = self.hidden_property_values.entry(key.clone()).or_default();
@@ -3491,15 +2584,9 @@ impl State {
             }
         }
 
-        // Same staleness handling as `hidden_numeric_buckets`/
-        // `numeric_bucket_counts` just above: a `color_by_property`
-        // naming a key that's since been removed (or that no longer has
-        // any values at all) would otherwise keep the "Properties"
-        // panel's "Color boxes by" selector showing a choice that no
-        // longer means anything, and every cube would silently fall back
-        // to Tag anyway (its `color_by_colors` lookup below would
-        // just be empty) — clearing it here instead keeps the panel's
-        // displayed selection honest.
+        // A selector naming a key that's gone (or, for "Scale boxes by",
+        // stopped being numeric) falls back to its default rather than
+        // showing a choice that no longer means anything.
         if self
             .color_by_property
             .as_ref()
@@ -3507,11 +2594,6 @@ impl State {
         {
             self.color_by_property = None;
         }
-
-        // Same reasoning, but gated on staying *numeric* rather than
-        // merely existing — `size_by_property` only ever names a
-        // property with a low-to-high spread to scale by (see
-        // `numeric_property_buckets`), never a plain category.
         if self
             .size_by_property
             .as_ref()
@@ -3519,10 +2601,6 @@ impl State {
         {
             self.size_by_property = None;
         }
-
-        // Same reasoning as `color_by_property` — `group_by_property`
-        // isn't restricted to numeric keys (see its own doc comment), so
-        // it's gated on merely existing, same as `color_by_property`.
         if self
             .group_by_property
             .as_ref()
@@ -3531,829 +2609,81 @@ impl State {
             self.group_by_property = None;
         }
 
-        // Computed inline via direct field access, not through the
-        // (otherwise identical) `Self::inspector_target` helper: a
-        // method call borrows `*self` as a whole from the caller's side
-        // regardless of which fields it actually touches, which would
-        // conflict with every other `&mut self.field` below in this
-        // same call — direct field expressions are what let the borrow
-        // checker see they're disjoint.
-        let inspector_target = if self.multi_selected.len() > 2 {
-            // Priority over `compare_id`/`selected_id` below — see
-            // `ui::InspectorTarget::CompareMany`'s own doc comment for
-            // why. Exactly 2 multi-selected still falls through to the
-            // ordinary `Compare` path below rather than this one, so a
-            // pair keeps its distance/Δ display either way it was picked.
-            // Shows whatever subset of the multi-selection still resolves
-            // to a real item — same graceful-degradation tolerance
-            // `next_selection` already applies when a stale id (deleted
-            // individually rather than through the bulk-delete path that
-            // keeps `multi_selected` itself in sync) lingers — rather
-            // than blanking out entirely just because the count dropped.
-            let items: Vec<&Item> = self
+        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &self.items {
+            *tag_counts.entry(item.tag().to_owned()).or_insert(0) += 1;
+        }
+
+        // Drafts for a tag/key/value that's gone are dropped, so stale
+        // text can't silently reattach if the same name reappears later.
+        self.tag_name_drafts
+            .retain(|tag, _| tag_counts.contains_key(tag));
+        self.property_key_drafts
+            .retain(|key, _| property_value_counts.contains_key(key));
+        self.property_value_drafts.retain(|key, drafts| {
+            let Some(values) = property_value_counts.get(key) else {
+                return false;
+            };
+            drafts.retain(|value, _| values.contains_key(value));
+            true
+        });
+
+        if self.hovered_id.as_ref().is_some_and(|id| {
+            !self
                 .items
                 .iter()
-                .filter(|item| self.multi_selected.contains(item.id()))
-                .collect();
-            if items.is_empty() {
-                ui::InspectorTarget::None
-            } else {
-                ui::InspectorTarget::CompareMany(items)
-            }
-        } else if let Some(compare_id) = self.compare_id.clone() {
-            let selected = self
-                .selected_id
-                .as_ref()
-                .and_then(|id| self.items.iter().find(|item| item.id() == id));
-            let compare = self.items.iter().find(|item| item.id() == &compare_id);
-            match (selected, compare) {
-                (Some(a), Some(b)) => ui::InspectorTarget::Compare(a, b),
-                _ => ui::InspectorTarget::None,
-            }
-        } else if let Some(selected_id) = self.selected_id.clone() {
-            match self.items.iter_mut().find(|item| item.id() == &selected_id) {
-                Some(item) => ui::InspectorTarget::Edit(item),
-                None => ui::InspectorTarget::None,
-            }
-        } else {
-            ui::InspectorTarget::None
-        };
-
-        let mut tag_rename_requested: Option<(String, String)> = None;
-        let mut generate_clicked = false;
-        let mut generate_cancel_clicked = false;
-        let generation_in_progress = self.generation_rx.is_some();
-        let mut suggest_property_clicked = false;
-        let mut suggest_cancel_clicked = false;
-        let suggestion_in_progress = self.suggestion_rx.is_some();
-        let mut duplicate_requested = false;
-        let mut save_clicked = false;
-        let mut undo_clicked = false;
-        let mut redo_clicked = false;
-        let mut export_clicked = false;
-        let mut import_clicked = false;
-        let mut screenshot_clicked = false;
-        let mut multi_toggle_requested: Option<ItemId> = None;
-        let mut range_select_requested: Option<ItemId> = None;
-        let mut bulk_delete_requested = false;
-        let mut multi_select_clear_requested = false;
-        let mut clear_all_requested = false;
-        let mut bulk_move_requested = false;
-        let mut bulk_set_tag_requested = false;
-        let mut bulk_set_property_requested = false;
-        let mut undo_to_requested: Option<usize> = None;
-        let mut redo_to_requested: Option<usize> = None;
-        let mut multi_focus_requested = false;
-
-        self.ui_panel_rects = ui::draw_panels(
-            &self.egui_ctx,
-            &mut self.search_query,
-            &mut self.show_item_labels,
-            &mut self.show_compass,
-            &mut self.show_connections,
-            &mut self.cube_scale,
-            &filter_preset_names,
-            &mut self.filter_preset_name_draft,
-            &mut filter_preset_save_clicked,
-            &mut filter_preset_apply_requested,
-            &mut filter_preset_remove_requested,
-            &mut self.show_help,
-            &tag_counts,
-            &region_counts,
-            &mut self.filter,
-            &mut self.region_labels,
-            &mut self.axis_labels,
-            &mut self.show_axis_labels_panel,
-            &mut self.hidden_tags,
-            &mut self.tag_name_drafts,
-            &mut tag_rename_requested,
-            &self.custom_colors,
-            &mut color_override_requested,
-            &mut color_reset_requested,
-            &property_value_counts,
-            &numeric_property_buckets,
-            &numeric_averages,
-            &self.hidden_numeric_buckets,
-            &mut bucket_hidden_requested,
-            &self.numeric_bucket_counts,
-            &mut bucket_count_requested,
-            &self.gradient_styles,
-            &mut gradient_style_requested,
-            &mut gradient_reset_requested,
-            &mut self.hidden_property_values,
-            &self.property_value_colors,
-            &mut self.color_by_property,
-            &mut self.size_by_property,
-            &mut self.group_by_property,
-            &mut property_color_override_requested,
-            &mut property_color_reset_requested,
-            &mut self.property_value_drafts,
-            &mut property_rename_requested,
-            &mut self.property_key_drafts,
-            &mut property_key_rename_requested,
-            &visible_items,
-            self.selected_id.as_ref(),
-            self.compare_id.as_ref(),
-            &mut list_selection_requested,
-            &self.multi_selected,
-            &mut multi_toggle_requested,
-            &mut range_select_requested,
-            &mut bulk_delete_requested,
-            &mut multi_select_clear_requested,
-            &mut self.bulk_edit_form,
-            &mut bulk_move_requested,
-            &mut bulk_set_tag_requested,
-            &mut bulk_set_property_requested,
-            &mut multi_focus_requested,
-            inspector_target,
-            &all_items_for_links,
-            &mut self.editing_selected,
-            &mut clear_selection,
-            &mut delete_requested,
-            &mut duplicate_requested,
-            &mut focus_requested,
-            &mut remove_property_key,
-            &all_property_keys,
-            &mut self.new_property_form,
-            &mut self.new_item_form,
-            &mut item_submitted,
-            &mut self.settings,
-            &self.generation_status,
-            generation_in_progress,
-            &mut generate_clicked,
-            &mut generate_cancel_clicked,
-            &mut self.suggest_property_key,
-            suggest_missing_count,
-            &self.suggestion_status,
-            suggestion_in_progress,
-            &mut suggest_property_clicked,
-            &mut suggest_cancel_clicked,
-            self.save_path.is_some(),
-            &self.save_status,
-            self.save_rx.is_some(),
-            &mut save_clicked,
-            !self.undo_stack.is_empty(),
-            !self.redo_stack.is_empty(),
-            &mut undo_clicked,
-            &mut redo_clicked,
-            &undo_labels,
-            &redo_labels,
-            &mut undo_to_requested,
-            &mut redo_to_requested,
-            &mut self.export_path_draft,
-            &self.export_status,
-            self.export_rx.is_some(),
-            &mut export_clicked,
-            &mut self.import_path_draft,
-            &self.import_status,
-            self.import_rx.is_some(),
-            &mut import_clicked,
-            &mut self.screenshot_path_draft,
-            &self.screenshot_status,
-            &mut screenshot_clicked,
-            &mut self.dark_mode,
-            &bookmark_names,
-            &mut self.bookmark_name_draft,
-            &mut bookmark_save_clicked,
-            &mut bookmark_goto_requested,
-            &mut bookmark_remove_requested,
-            total_item_count,
-            &mut clear_all_requested,
-        );
-
-        if let Some(key) = remove_property_key {
-            log::debug!(
-                "removing property {key:?} from all {} items",
-                self.items.len()
-            );
-            for item in &mut self.items {
-                item.properties_mut().remove(&key);
-            }
-            // Otherwise this key's hidden/color/draft state would sit
-            // around unreachable (the "Properties" panel has nothing
-            // left to show it against) and silently reattach, as if the
-            // user had set it up fresh, if a key with the same name is
-            // ever added again later.
-            self.hidden_property_values.remove(&key);
-            self.property_value_colors.remove(&key);
-            self.property_value_drafts.remove(&key);
-            if self.color_by_property.as_deref() == Some(key.as_str()) {
-                self.color_by_property = None;
-            }
+                .any(|item| item.id() == id && self.is_visible(item))
+        }) {
+            self.hovered_id = None;
         }
 
-        // "Cancel" (shown only while a request is in flight — see
-        // `ui::draw_settings`) doesn't actually stop the blocking
-        // `ureq` call already running on the background thread; it just
-        // drops this end of its channel and goes back to `Idle` right
-        // away, so the UI stops showing "in progress" and a fresh
-        // request can start immediately instead of waiting out
-        // `ollama::REQUEST_TIMEOUT`. The abandoned thread's own
-        // `tx.send(result)`, whenever it eventually finishes, then finds
-        // nobody listening and is silently dropped — same as if `State`
-        // itself had been dropped mid-request.
-        if generate_cancel_clicked {
-            log::debug!("generation cancelled");
-            self.generation_rx = None;
-            self.generation_status = GenerationStatus::Idle;
-        }
-        if suggest_cancel_clicked {
-            log::debug!("property suggestion cancelled");
-            self.suggestion_rx = None;
-            self.suggestion_status = GenerationStatus::Idle;
-        }
+        let mut visible_items: Vec<(ItemId, String, String)> = self
+            .items
+            .iter()
+            .filter(|item| self.is_visible(item))
+            .map(|item| {
+                (
+                    item.id().clone(),
+                    item.name().to_owned(),
+                    item.tag().to_owned(),
+                )
+            })
+            .collect();
+        visible_items.sort_by(|a, b| a.1.cmp(&b.1));
+        let visible_order = visible_items.iter().map(|(id, _, _)| id.clone()).collect();
 
-        if generate_clicked && self.generation_rx.is_none() {
-            let host = self.settings.ollama_host.trim().to_owned();
-            let model = self.settings.ollama_model.trim().to_owned();
-            let prompt = self.settings.graph_prompt.trim().to_owned();
-
-            log::debug!("starting generation: host={host:?} model={model:?}");
-            let (tx, rx) = mpsc::channel();
-            self.generation_rx = Some(rx);
-            self.generation_status = GenerationStatus::InProgress;
-
-            std::thread::spawn(move || {
-                let result = ollama::generate_graph(&host, &model, &prompt);
-                // The receiver only goes away if `State` itself is
-                // dropped (e.g. the window closed) or the request is
-                // cancelled (see the `generate_cancel_clicked` handling
-                // above) mid-request; nothing to report back to at that
-                // point.
-                let _ = tx.send(result);
-            });
-        }
-
-        if suggest_property_clicked && self.suggestion_rx.is_none() {
-            let key = self.suggest_property_key.trim().to_owned();
-            let host = self.settings.ollama_host.trim().to_owned();
-            let model = self.settings.ollama_model.trim().to_owned();
-            let contexts: Vec<ollama::ItemContext> = self
-                .items
+        let suggest_missing_count = (!self.suggest_property_key.trim().is_empty()).then(|| {
+            let key = self.suggest_property_key.trim();
+            self.items
                 .iter()
                 .filter(|item| {
                     item.properties()
-                        .get(&key)
+                        .get(key)
                         .is_none_or(|value| value.is_empty())
                 })
-                .map(|item| ollama::ItemContext {
-                    name: item.name().to_owned(),
-                    tag: item.tag().to_owned(),
-                    properties: item.properties().clone(),
-                })
-                .collect();
+                .count()
+        });
 
-            if contexts.is_empty() {
-                self.suggestion_status =
-                    GenerationStatus::Error(format!("every item already has {key:?} set"));
-            } else {
-                log::debug!(
-                    "starting property suggestion: key={key:?} host={host:?} model={model:?} items={}",
-                    contexts.len()
-                );
-                let (tx, rx) = mpsc::channel();
-                self.suggestion_rx = Some(rx);
-                self.suggestion_status = GenerationStatus::InProgress;
+        let mut all_items_for_links: Vec<(ItemId, String)> = self
+            .items
+            .iter()
+            .map(|item| (item.id().clone(), item.name().to_owned()))
+            .collect();
+        all_items_for_links.sort_by(|a, b| a.1.cmp(&b.1));
 
-                std::thread::spawn(move || {
-                    let result = ollama::suggest_property(&host, &model, &key, &contexts)
-                        .map(|suggestions| (key, suggestions));
-                    let _ = tx.send(result);
-                });
-            }
-        }
+        let is_dirty = self
+            .saved_items_snapshot
+            .as_ref()
+            .is_some_and(|saved| saved != &self.items);
 
-        if let Some((old_name, new_name)) = tag_rename_requested {
-            log::debug!(
-                "renaming tag {old_name:?} -> {new_name:?} on all {} items",
-                self.items.len()
-            );
-            for item in &mut self.items {
-                if item.tag() == old_name {
-                    *item.tag_mut() = new_name.clone();
-                }
-            }
-            if self.hidden_tags.remove(&old_name) {
-                self.hidden_tags.insert(new_name.clone());
-            }
-            // A custom color follows a rename too, same as visibility —
-            // it's the *tag's* color, not tied to the specific
-            // string it happened to be spelled as before.
-            if let Some(color) = self.custom_colors.remove(&old_name) {
-                self.custom_colors.insert(new_name.clone(), color);
-            }
-            // Drops the stale draft under the old name and reseeds the
-            // new one to its own (just-confirmed) name, rather than
-            // leaving whatever partial text was typed sitting there.
-            self.tag_name_drafts.remove(&old_name);
-            self.tag_name_drafts.insert(new_name.clone(), new_name);
-        }
-
-        if let Some((tag, color)) = color_override_requested {
-            log::debug!("custom color for {tag:?}: {color:?}");
-            self.custom_colors.insert(tag, color);
-        }
-        if let Some(tag) = color_reset_requested {
-            log::debug!("reset {tag:?} to its default color");
-            self.custom_colors.remove(&tag);
-        }
-
-        if let Some((key, old_value, new_value)) = property_rename_requested {
-            log::debug!(
-                "renaming property {key:?} value {old_value:?} -> {new_value:?} on all {} items",
-                self.items.len()
-            );
-            for item in &mut self.items {
-                if item.properties().get(&key).map(String::as_str) == Some(old_value.as_str()) {
-                    item.properties_mut().insert(key.clone(), new_value.clone());
-                }
-            }
-            if let Some(hidden) = self.hidden_property_values.get_mut(&key)
-                && hidden.remove(&old_value)
-            {
-                hidden.insert(new_value.clone());
-            }
-            // A custom color follows a rename too, same as visibility —
-            // it's the *value's* color, not tied to the specific string
-            // it happened to be spelled as before.
-            if let Some(colors) = self.property_value_colors.get_mut(&key)
-                && let Some(color) = colors.remove(&old_value)
-            {
-                colors.insert(new_value.clone(), color);
-            }
-            if let Some(drafts) = self.property_value_drafts.get_mut(&key) {
-                drafts.remove(&old_value);
-                drafts.insert(new_value.clone(), new_value);
-            }
-        }
-
-        if let Some((old_key, new_key)) = property_key_rename_requested {
-            log::debug!(
-                "renaming property key {old_key:?} -> {new_key:?} on all {} items",
-                self.items.len()
-            );
-            for item in &mut self.items {
-                if let Some(value) = item.properties_mut().remove(&old_key) {
-                    item.properties_mut().insert(new_key.clone(), value);
-                }
-            }
-            // Every other piece of per-key state follows the rename too,
-            // same reasoning as a tag/value rename above — it's the
-            // *key's* hidden set/colors/bucket settings/gradient, not
-            // tied to the specific string it happened to be spelled as
-            // before.
-            if let Some(hidden) = self.hidden_property_values.remove(&old_key) {
-                self.hidden_property_values.insert(new_key.clone(), hidden);
-            }
-            if let Some(colors) = self.property_value_colors.remove(&old_key) {
-                self.property_value_colors.insert(new_key.clone(), colors);
-            }
-            if let Some(drafts) = self.property_value_drafts.remove(&old_key) {
-                self.property_value_drafts.insert(new_key.clone(), drafts);
-            }
-            if let Some(hidden_buckets) = self.hidden_numeric_buckets.remove(&old_key) {
-                self.hidden_numeric_buckets
-                    .insert(new_key.clone(), hidden_buckets);
-            }
-            if let Some(count) = self.numeric_bucket_counts.remove(&old_key) {
-                self.numeric_bucket_counts.insert(new_key.clone(), count);
-            }
-            if let Some(style) = self.gradient_styles.remove(&old_key) {
-                self.gradient_styles.insert(new_key.clone(), style);
-            }
-            if self.color_by_property.as_deref() == Some(old_key.as_str()) {
-                self.color_by_property = Some(new_key.clone());
-            }
-            if self.size_by_property.as_deref() == Some(old_key.as_str()) {
-                self.size_by_property = Some(new_key.clone());
-            }
-            if self.group_by_property.as_deref() == Some(old_key.as_str()) {
-                self.group_by_property = Some(new_key.clone());
-            }
-            if self.suggest_property_key == old_key {
-                self.suggest_property_key = new_key.clone();
-            }
-            // Drops the stale draft under the old key — the pruning at
-            // the top of `draw_property_filters` would clear it next
-            // frame anyway (the old key no longer exists), but doing it
-            // here avoids relying on that timing.
-            self.property_key_drafts.remove(&old_key);
-        }
-
-        if let Some((key, value, color)) = property_color_override_requested {
-            log::debug!("custom color for property {key:?}={value:?}: {color:?}");
-            self.property_value_colors
-                .entry(key)
-                .or_default()
-                .insert(value, color);
-        }
-        if let Some((key, value)) = property_color_reset_requested {
-            log::debug!("reset property {key:?}={value:?} to its default color");
-            if let Some(colors) = self.property_value_colors.get_mut(&key) {
-                colors.remove(&value);
-            }
-        }
-        if let Some((key, count)) = bucket_count_requested {
-            log::debug!("numeric property {key:?} bucket count -> {count}");
-            if count == DEFAULT_NUMERIC_BUCKET_COUNT {
-                self.numeric_bucket_counts.remove(&key);
-            } else {
-                self.numeric_bucket_counts.insert(key, count);
-            }
-        }
-        if let Some((key, (low, high), hidden)) = bucket_hidden_requested {
-            log::debug!("numeric property {key:?} bucket {low}-{high}: hidden={hidden}");
-            let bits = (low.to_bits(), high.to_bits());
-            let bounds = self.hidden_numeric_buckets.entry(key).or_default();
-            if hidden {
-                bounds.insert(bits);
-            } else {
-                bounds.remove(&bits);
-            }
-        }
-        if let Some((key, style)) = gradient_style_requested {
-            log::debug!(
-                "numeric property {key:?} gradient -> low={:?} high={:?} contrast={}",
-                style.low,
-                style.high,
-                style.contrast
-            );
-            // Same sparse-entries convention as `bucket_count_requested`
-            // just above: a style that's back to matching the default
-            // (e.g. the user dragged contrast back to `1.0` by hand)
-            // doesn't need its own entry at all.
-            if style == GradientStyle::default() {
-                self.gradient_styles.remove(&key);
-            } else {
-                self.gradient_styles.insert(key, style);
-            }
-        }
-        if let Some(key) = gradient_reset_requested {
-            log::debug!("reset numeric property {key:?} gradient to its default");
-            self.gradient_styles.remove(&key);
-        }
-
-        if clear_selection {
-            self.clear_selection();
-        }
-
-        if delete_requested {
-            self.delete_selected();
-        }
-
-        if let Some((id, as_compare)) = list_selection_requested {
-            self.select_item(Some(id), as_compare);
-        }
-        if let Some(id) = multi_toggle_requested {
-            self.multi_select_toggle(id);
-        }
-        if let Some(id) = range_select_requested {
-            self.multi_select_range(id, &visible_order);
-        }
-        if multi_select_clear_requested {
-            self.clear_multi_selection();
-        }
-        if bulk_delete_requested {
-            self.delete_multi_selected();
-        }
-        if clear_all_requested {
-            self.clear_all_items();
-        }
-        if bulk_move_requested {
-            let (dx, dy, dz) = (
-                self.bulk_edit_form.dx,
-                self.bulk_edit_form.dy,
-                self.bulk_edit_form.dz,
-            );
-            self.bulk_move_selected(dx, dy, dz);
-            // Reset back to "no offset" so a stray extra click on "Move"
-            // doesn't silently nudge the same items again.
-            self.bulk_edit_form.dx = 0.0;
-            self.bulk_edit_form.dy = 0.0;
-            self.bulk_edit_form.dz = 0.0;
-        }
-        if bulk_set_tag_requested {
-            let tag = self.bulk_edit_form.tag.trim().to_owned();
-            if !tag.is_empty() {
-                self.bulk_set_tag(&tag);
-            }
-            self.bulk_edit_form.tag.clear();
-        }
-        if bulk_set_property_requested {
-            let key = self.bulk_edit_form.property_key.trim().to_owned();
-            let value = self.bulk_edit_form.property_value.trim().to_owned();
-            if !key.is_empty() {
-                self.bulk_set_property(&key, &value);
-            }
-            self.bulk_edit_form.property_key.clear();
-            self.bulk_edit_form.property_value.clear();
-        }
-        if multi_focus_requested {
-            self.focus_on_multi_selected();
-        }
-
-        if focus_requested {
-            self.focus_on_selected();
-        }
-
-        if (duplicate_requested || duplicate_shortcut_pressed)
-            && let Some(id) = self.selected_id.clone()
-            && let Some(original) = self.items.iter().find(|item| item.id() == &id).cloned()
-        {
-            let new_id = fresh_item_id(&self.items, &mut self.next_item_ordinal, "duplicate");
-            let duplicate = duplicate_of(&original, new_id);
-            log::debug!("duplicated item {:?} as {:?}", id, duplicate.id());
-            self.selected_id = Some(duplicate.id().clone());
-            self.items.push(duplicate);
-        }
-
-        if save_clicked {
-            self.save_to_disk();
-        }
-        // Re-baselines `items_before_edits` immediately after applying,
-        // same reasoning as the `Ctrl+Z`/`Ctrl+Shift+Z` handling above —
-        // undo/redo triggered by a button click can only be discovered
-        // here, *after* `items_before_edits` was already captured (it
-        // depends on `draw_panels`'s return value), so without this the
-        // diff at the bottom of this function would mistake undo/redo's
-        // own item-list swap for a fresh edit: pushing the pre-undo state
-        // right back onto `undo_stack` and wiping the `redo_stack` entry
-        // `self.undo()` just correctly populated.
-        if undo_clicked {
-            self.undo();
-            items_before_edits = self.items.clone();
-        }
-        if redo_clicked {
-            self.redo();
-            items_before_edits = self.items.clone();
-        }
-        // Same re-baselining as `undo_clicked`/`redo_clicked` just above,
-        // for the same reason — a "History" panel row can jump several
-        // steps in one click, but it's still discovered only after
-        // `items_before_edits` was already captured.
-        if let Some(count) = undo_to_requested {
-            self.undo_to(count);
-            items_before_edits = self.items.clone();
-        }
-        if let Some(count) = redo_to_requested {
-            self.redo_to(count);
-            items_before_edits = self.items.clone();
-        }
-        if export_clicked {
-            let path = self.export_path_draft.clone();
-            self.export_visible(&path);
-        }
-        if import_clicked {
-            let path = self.import_path_draft.clone();
-            self.import_from(&path);
-        }
-        if screenshot_clicked {
-            // Only *arms* the capture here — the frame this button click
-            // was drawn in hasn't actually been rendered yet at this
-            // point in `render`, so the real work happens at the very
-            // end of this same call (see `capture_screenshot`'s doc
-            // comment and its call site below).
-            if self.screenshot_path_draft.trim().is_empty() {
-                self.screenshot_status = SaveStatus::Error("enter a file path first".to_owned());
-            } else {
-                self.screenshot_requested = true;
-            }
-        }
-
-        if bookmark_save_clicked {
-            let name = std::mem::take(&mut self.bookmark_name_draft);
-            self.save_bookmark(&name);
-        }
-        if let Some(index) = bookmark_goto_requested {
-            self.goto_bookmark(index);
-        }
-        if let Some(index) = bookmark_remove_requested {
-            self.remove_bookmark(index);
-        }
-
-        if filter_preset_save_clicked {
-            let name = std::mem::take(&mut self.filter_preset_name_draft);
-            self.save_filter_preset(&name);
-        }
-        if let Some(index) = filter_preset_apply_requested {
-            self.apply_filter_preset(index);
-        }
-        if let Some(index) = filter_preset_remove_requested {
-            self.remove_filter_preset(index);
-        }
-
-        if item_submitted {
-            let id = fresh_item_id(&self.items, &mut self.next_item_ordinal, "added");
-
-            let position = Position::new(
-                self.new_item_form.x,
-                self.new_item_form.y,
-                self.new_item_form.z,
-            );
-            let item = Item::new(
-                id,
-                self.new_item_form.name.trim(),
-                self.new_item_form.tag.trim(),
-                position,
-            );
-            log::debug!("added item {:?} at {:?}", item.name(), position);
-            self.items.push(item);
-
-            // Not auto-reframed: the "region filter changed" block below
-            // is the only place this function reframes the camera, and
-            // adding an item — like hiding a tag — is populating
-            // the current view, not navigating to a new one.
-            self.new_item_form = NewItemForm::default();
-        }
-
-        // A property key can also first appear *during* this same frame
-        // — "Add property" in the Inspector only ever touches the one
-        // item being edited (see `ui::draw_item_editor`), and "Import
-        // from..." merges in whatever keys the loaded file happens to
-        // carry — so the backfill above (computed from `self.items`
-        // *before* `draw_panels` and the `*_requested` blocks below it
-        // ran) can't have seen it yet. Re-running it now, right before
-        // the undo diff, folds that propagation into the very same undo
-        // step as the edit that introduced the key, instead of it
-        // showing up a frame later as its own separate, confusingly-
-        // labeled step that a plain `Ctrl+Z` would undo first, leaving
-        // the actual edit still applied.
-        backfill_property_keys(&mut self.items);
-
-        record_undo_step(
-            &mut self.undo_stack,
-            &mut self.redo_stack,
-            items_before_edits,
-            &self.items,
+        let color_by_colors = compute_color_by_colors(
+            self.color_by_property.as_deref(),
+            &property_value_counts,
+            &numeric_property_buckets,
+            &self.gradient_styles,
+            &self.property_value_colors,
         );
 
-        // Filtering *down* to a region should feel like zooming into it —
-        // reframe the camera whenever the region filter change hid
-        // something that was visible a moment ago (see
-        // `filter_hides_something_new`'s doc comment for why unhiding
-        // alone deliberately doesn't reframe, same as a tag
-        // visibility toggle never does). Done *before* the compass
-        // labels are painted below (and before the GPU camera buffer is
-        // written, later in this function) so both use this frame's
-        // final camera — using the pre-reframe one for either would make
-        // the labels/3D-scene visibly lag the reframe by a frame.
-        if filter_hides_something_new(filter_before, self.filter) {
-            log::debug!(
-                "region filter hid something: {:?} -> reframing",
-                self.filter
-            );
-            self.reset_camera();
-        }
-
-        // Only rewrites the vertex buffer when the "Cube size" slider
-        // actually moved this frame — cheap regardless (8 vertices), but
-        // no reason to hit the GPU with an identical write on the many
-        // frames where it didn't.
-        if self.cube_scale != cube_scale_before {
-            let scaled: [Vertex; 8] = CUBE_VERTICES.map(|vertex| Vertex {
-                position: [
-                    vertex.position[0] * self.cube_scale,
-                    vertex.position[1] * self.cube_scale,
-                    vertex.position[2] * self.cube_scale,
-                ],
-            });
-            self.queue
-                .write_buffer(&self.item_vertex_buffer, 0, bytemuck::cast_slice(&scaled));
-        }
-
-        if self.show_compass {
-            ui::draw_compass_labels(
-                &self.egui_ctx,
-                &self.camera,
-                viewport_size,
-                self.compass_reach,
-                &self.axis_labels,
-            );
-        }
-        ui::draw_item_labels(
-            &self.egui_ctx,
-            &self.items,
-            self.filter,
-            &self.hidden_tags,
-            &self.hidden_property_values,
-            &self.search_query,
-            self.show_item_labels,
-            &self.camera,
-            viewport_size,
-        );
-
-        // Drawn from the same post-reframe camera as the two calls
-        // above, for the same reason (see `draw_panels`'s own doc
-        // comment on why it can't itself be called from that camera —
-        // this function isn't part of `draw_panels`, so it doesn't share
-        // that constraint, but it does share the "must reflect this
-        // frame's *final* camera" requirement). Its rect is appended to
-        // `ui_panel_rects` by hand (rather than folded into
-        // `draw_panels`'s own return value) for the same reason: it
-        // isn't drawn until after `draw_panels` has already returned.
-        let (minimap_rect, minimap_clicked) = ui::draw_minimap(
-            &self.egui_ctx,
-            &self.items,
-            self.filter,
-            &self.hidden_tags,
-            &self.hidden_property_values,
-            &self.search_query,
-            &self.custom_colors,
-            self.compass_reach,
-            &self.camera,
-            self.selected_id.as_ref(),
-        );
-        if let Some(rect) = minimap_rect {
-            self.ui_panel_rects.push(rect);
-        }
-        if let Some(id) = minimap_clicked {
-            self.select_item(Some(id), false);
-        }
-
-        if let Some((start, end)) = self.box_select_drag {
-            ui::draw_box_select(&self.egui_ctx, start, end);
-        }
-        let mut full_output = self.egui_ctx.end_pass();
-
-        // Uploads this frame's final camera (after the possible reframe
-        // above) to the GPU. Doing this here, rather than relying on a
-        // separate external call before `render()`, guarantees the 3D
-        // pass below never draws with a stale matrix — a caller-driven
-        // `update()` before `render()` can't see a reframe that only
-        // happens *inside* this function.
-        self.update();
-
-        // The "color boxes by <property>" lookup (value -> color) for
-        // whichever property (if any) `color_by_property` currently
-        // names — computed fresh each frame, after `draw_panels` above
-        // (so a selector change this same frame already takes effect,
-        // not one frame late), from the same `property_value_counts`/
-        // `numeric_property_buckets` it read. A numeric property gets
-        // the same low-to-high gradient the "Properties" panel's own
-        // bucket rows use (see `gradient_color`/`apply_contrast` and
-        // `gradient_styles` for that property's own low/high/contrast,
-        // if customized), just evaluated per exact value here rather
-        // than snapped to a bucket, so two items only a little apart in
-        // value read as only a little apart in color instead of jumping
-        // a whole bucket's width at a time. A categorical property
-        // reuses its panel row color — a custom override from
-        // `property_value_colors` where one was set, otherwise the same
-        // deterministic hash-based default every unstyled value gets
-        // there — so the 3D view and the panel never show a given value
-        // two different colors.
-        let color_by_colors: Option<HashMap<String, [f32; 3]>> =
-            self.color_by_property.as_ref().map(|key| {
-                if let Some(buckets) = numeric_property_buckets.get(key) {
-                    let overall_low = buckets.first().map_or(0.0, |bucket| bucket.low);
-                    let overall_high = buckets.last().map_or(0.0, |bucket| bucket.high);
-                    let overall_span = overall_high - overall_low;
-                    let style = self.gradient_styles.get(key).copied().unwrap_or_default();
-                    property_value_counts
-                        .get(key)
-                        .into_iter()
-                        .flat_map(|values| values.keys())
-                        .filter_map(|value| {
-                            let number: f64 = value.trim().parse().ok()?;
-                            let t = if overall_span <= 0.0 {
-                                0.0
-                            } else {
-                                ((number - overall_low) / overall_span) as f32
-                            };
-                            Some((
-                                value.clone(),
-                                gradient_color(
-                                    apply_contrast(t, style.contrast),
-                                    style.low,
-                                    style.high,
-                                ),
-                            ))
-                        })
-                        .collect()
-                } else {
-                    let overrides = self.property_value_colors.get(key);
-                    property_value_counts
-                        .get(key)
-                        .into_iter()
-                        .flat_map(|values| values.keys())
-                        .map(|value| {
-                            let color = overrides
-                                .and_then(|colors| colors.get(value))
-                                .copied()
-                                .unwrap_or_else(|| tag_color(value));
-                            (value.clone(), color)
-                        })
-                        .collect()
-                }
-            });
-
-        // The "scale boxes by <property>" lookup (value -> size
-        // multiplier) for whichever numeric property (if any)
-        // `size_by_property` currently names — same freshness and
-        // per-exact-value reasoning as `color_by_colors` above, just
-        // mapped to `[MIN_SIZE_SCALE, MAX_SIZE_SCALE]` instead of a
-        // color. Always the numeric branch: `size_by_property` is kept
-        // numeric-only by the staleness check above, since a plain
-        // category has no "small vs. large" ordering to map to a size.
         let size_by_scales: Option<HashMap<String, f32>> =
             self.size_by_property.as_ref().and_then(|key| {
                 let buckets = numeric_property_buckets.get(key)?;
@@ -4380,95 +2710,29 @@ impl State {
                         .collect(),
                 )
             });
+        self.cached_size_by_scales = self.size_by_property.clone().zip(size_by_scales.clone());
 
-        let instances = build_visible_instances(
-            &self.items,
-            self.filter,
-            &self.hidden_tags,
-            &self.hidden_property_values,
-            &self.search_query,
-            &self.custom_colors,
-            self.color_by_property
-                .as_deref()
-                .zip(color_by_colors.as_ref()),
-            self.size_by_property
-                .as_deref()
-                .zip(size_by_scales.as_ref()),
-        );
-        upload(
-            &self.device,
-            &self.queue,
-            &mut self.instance_buffer,
-            &mut self.instance_capacity,
-            &instances,
-            "Item Instance Buffer",
-        );
-        self.instance_count = instances.len() as u32;
+        let item_colors: HashMap<ItemId, [f32; 3]> = self
+            .items
+            .iter()
+            .map(|item| {
+                let color = self
+                    .color_by_property
+                    .as_deref()
+                    .zip(color_by_colors.as_ref())
+                    .and_then(|(key, colors)| {
+                        item.properties().get(key).and_then(|v| colors.get(v))
+                    })
+                    .copied()
+                    .unwrap_or_else(|| effective_tag_color(item.tag(), &self.custom_colors));
+                (item.id().clone(), color)
+            })
+            .collect();
 
-        // Rebuilt every frame from the current filter (not just once at
-        // startup) so a hidden region's arms/boundary edges actually
-        // fade — cheap regardless (a couple dozen vertices) given items
-        // and the highlight wireframe below are already rebuilt the
-        // same way every frame.
-        let compass_lines = build_compass_lines(self.compass_reach, self.filter);
-        upload(
-            &self.device,
-            &self.queue,
-            &mut self.compass_buffer,
-            &mut self.compass_capacity,
-            &compass_lines,
-            "Compass Line Buffer",
-        );
-        self.compass_count = compass_lines.len() as u32;
-
-        let highlight = self.build_highlight_lines(
-            self.size_by_property
-                .as_deref()
-                .zip(size_by_scales.as_ref()),
-        );
-        upload(
-            &self.device,
-            &self.queue,
-            &mut self.highlight_buffer,
-            &mut self.highlight_capacity,
-            &highlight,
-            "Highlight Line Buffer",
-        );
-        self.highlight_count = highlight.len() as u32;
-
-        let connections = build_connection_lines(
-            &self.items,
-            self.filter,
-            &self.hidden_tags,
-            &self.hidden_property_values,
-            &self.search_query,
-        );
-        upload(
-            &self.device,
-            &self.queue,
-            &mut self.connection_buffer,
-            &mut self.connection_capacity,
-            &connections,
-            "Connection Line Buffer",
-        );
-        self.connection_count = connections.len() as u32;
-
-        // The "Group boxes by" lookup for whichever property (if any)
-        // `group_by_property` currently names. A numeric property (see
-        // `geometry::build_group_boxes`'s doc comment for why) groups by
-        // *bucket*, not by raw exact value — `group_by_value_buckets`
-        // maps every exact value string to its bucket's range label
-        // (e.g. "900 – 1800"), and `group_by_colors` is keyed by that
-        // same label, colored the same low-to-high gradient the
-        // "Properties" panel's own bucket rows use (see
-        // `color_by_colors`'s numeric branch above). A categorical
-        // property needs no such translation (label == value already),
-        // and reuses the exact same per-value coloring `color_by_colors`'
-        // categorical branch computes — a custom override from
-        // `property_value_colors`, falling back to the deterministic
-        // hash-based default — so a group's box color always matches
-        // what that value would render as if "Color boxes by" were also
-        // set to the same property.
+        // "Group boxes by": a numeric property groups by bucket (each
+        // value mapped to its bucket's range label, colored along the
+        // same gradient its bucket rows use); a categorical one by exact
+        // value, in the same color "Color boxes by" would give it.
         let group_by_value_buckets: Option<HashMap<String, String>> =
             self.group_by_property.as_ref().and_then(|key| {
                 let buckets = numeric_property_buckets.get(key)?;
@@ -4476,11 +2740,7 @@ impl State {
                     buckets
                         .iter()
                         .flat_map(|bucket| {
-                            let label = format!(
-                                "{} – {}",
-                                ui::format_range_bound(bucket.low),
-                                ui::format_range_bound(bucket.high)
-                            );
+                            let label = bucket_label(bucket);
                             bucket
                                 .values
                                 .iter()
@@ -4492,30 +2752,17 @@ impl State {
         let group_by_colors: Option<HashMap<String, [f32; 3]>> =
             self.group_by_property.as_ref().map(|key| {
                 if let Some(buckets) = numeric_property_buckets.get(key) {
-                    let overall_low = buckets.first().map_or(0.0, |bucket| bucket.low);
-                    let overall_high = buckets.last().map_or(0.0, |bucket| bucket.high);
-                    let overall_span = overall_high - overall_low;
                     let style = self.gradient_styles.get(key).copied().unwrap_or_default();
                     buckets
                         .iter()
                         .map(|bucket| {
-                            let label = format!(
-                                "{} – {}",
-                                ui::format_range_bound(bucket.low),
-                                ui::format_range_bound(bucket.high)
-                            );
-                            let t = if overall_span <= 0.0 {
-                                0.0
-                            } else {
-                                let midpoint = f64::midpoint(bucket.low, bucket.high);
-                                ((midpoint - overall_low) / overall_span) as f32
-                            };
+                            let t = bucket_gradient_position(buckets, bucket);
                             let color = gradient_color(
                                 apply_contrast(t, style.contrast),
                                 style.low,
                                 style.high,
                             );
-                            (label, color)
+                            (bucket_label(bucket), color)
                         })
                         .collect()
                 } else {
@@ -4535,7 +2782,46 @@ impl State {
                 }
             });
 
-        let group_boxes = build_group_boxes(
+        let instances = build_visible_instances(
+            &self.items,
+            self.filter,
+            &self.hidden_tags,
+            &self.hidden_property_values,
+            &self.search_query,
+            &self.custom_colors,
+            self.color_by_property
+                .as_deref()
+                .zip(color_by_colors.as_ref()),
+            self.size_by_property
+                .as_deref()
+                .zip(size_by_scales.as_ref()),
+        );
+
+        let compass = if self.show_compass {
+            let mut lines = build_compass_lines(self.compass_reach, self.filter);
+            lines.extend(build_ground_grid_lines(
+                self.compass_reach,
+                self.filter,
+                self.dark_mode,
+            ));
+            lines
+        } else {
+            Vec::new()
+        };
+
+        let connections = if self.show_connections {
+            build_connection_lines(
+                &self.items,
+                self.filter,
+                &self.hidden_tags,
+                &self.hidden_property_values,
+                &self.search_query,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let groups = build_group_boxes_with_padding(
             &self.items,
             self.filter,
             &self.hidden_tags,
@@ -4545,153 +2831,448 @@ impl State {
                 .as_deref()
                 .zip(group_by_colors.as_ref())
                 .map(|(key, colors)| (key, colors, group_by_value_buckets.as_ref())),
+            0.6 * self.cube_scale.max(1.0),
         );
-        upload(
-            &self.device,
-            &self.queue,
-            &mut self.group_buffer,
-            &mut self.group_capacity,
-            &group_boxes,
-            "Group Box Line Buffer",
+
+        self.derived = Derived {
+            tag_counts,
+            region_counts: region_counts_for(&self.items),
+            undo_labels: undo_history_labels(&self.undo_stack, &self.items),
+            redo_labels: redo_history_labels(&self.redo_stack, &self.items),
+            visible_items,
+            visible_order,
+            suggest_missing_count,
+            all_items_for_links,
+            all_property_keys,
+            property_value_counts,
+            numeric_property_buckets,
+            numeric_averages,
+            is_dirty,
+            item_colors,
+            size_by_scales,
+        };
+
+        self.geometry.instances = Versioned::new(instances);
+        self.geometry.compass = Versioned::new(compass);
+        self.geometry.connections = Versioned::new(connections);
+        self.geometry.groups = Versioned::new(groups);
+        self.rebuild_highlight();
+    }
+
+    /// Rebuilds just the selection/hover wireframes.
+    fn rebuild_highlight(&mut self) {
+        let highlight = self.build_highlight_lines(
+            self.size_by_property
+                .as_deref()
+                .zip(self.derived.size_by_scales.as_ref()),
         );
-        self.group_count = group_boxes.len() as u32;
+        self.geometry.highlight = Versioned::new(highlight);
+    }
 
-        self.egui_winit
-            .handle_platform_output(&self.window, full_output.platform_output);
-        let paint_jobs = self
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+    /// The "Reset all filters" button.
+    pub(super) fn reset_all_filters(&mut self) {
+        self.filter = RegionFilter::default();
+        self.hidden_tags.clear();
+        self.hidden_property_values.clear();
+        self.hidden_numeric_buckets.clear();
+        self.search_query.clear();
+    }
 
-        for (id, deltas) in &full_output.textures_delta.set {
-            for image_delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, image_delta);
+    /// Removes property `key` from every item, along with every piece of
+    /// per-key panel state — otherwise it would silently reattach if a
+    /// key with the same name were added again later.
+    pub(super) fn remove_property_key(&mut self, key: &str) {
+        log::debug!(
+            "removing property {key:?} from all {} items",
+            self.items.len()
+        );
+        for item in &mut self.items {
+            item.properties_mut().remove(key);
+        }
+        self.hidden_property_values.remove(key);
+        self.property_value_colors.remove(key);
+        self.property_value_drafts.remove(key);
+        self.property_key_drafts.remove(key);
+        self.hidden_numeric_buckets.remove(key);
+        self.numeric_bucket_counts.remove(key);
+        self.gradient_styles.remove(key);
+        for selector in [
+            &mut self.color_by_property,
+            &mut self.size_by_property,
+            &mut self.group_by_property,
+        ] {
+            if selector.as_deref() == Some(key) {
+                *selector = None;
             }
         }
+    }
 
-        let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Render Encoder"),
-            });
-
-        let user_cmd_bufs = self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
-
-        // Deferred until here (rather than computed up front): it holds
-        // a borrow of `self.msaa` that would otherwise span the whole
-        // function, conflicting with the `&mut self` calls above (namely
-        // `reset_camera`) that run between acquiring the frame and
-        // actually needing this.
-        let (color_view, resolve_target) = match &self.msaa.view {
-            Some(msaa_view) => (msaa_view, Some(&surface_view)),
-            None => (&surface_view, None),
-        };
-
-        self.render_items(color_view, resolve_target, &mut encoder);
-        self.render_lines(color_view, resolve_target, &mut encoder);
-
+    /// Renames tag `old_name` on every item; its visibility and custom
+    /// color follow it. Rejected (the draft just resets) if the new name
+    /// is blank, unchanged, or already another tag — that would silently
+    /// merge two tag groups.
+    pub(super) fn rename_tag(&mut self, old_name: &str) {
+        let new_name = self
+            .tag_name_drafts
+            .remove(old_name)
+            .map(|draft| draft.trim().to_owned())
+            .unwrap_or_default();
+        if new_name.is_empty()
+            || new_name == old_name
+            || self.derived.tag_counts.contains_key(&new_name)
         {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Egui Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &surface_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-
-            // `Renderer::render` requires a `'static` pass; sound here
-            // since this pass is scoped to this call and never outlives
-            // `encoder`.
-            let mut pass = pass.forget_lifetime();
-            self.egui_renderer
-                .render(&mut pass, &paint_jobs, &screen_descriptor);
+            return;
         }
 
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
-        }
-        // `TexturesDelta::drop` asserts it was fully handled; the loop
-        // above only borrowed it, so it needs telling explicitly.
-        full_output.textures_delta.clear();
-
-        if !user_cmd_bufs.is_empty() {
-            self.queue.submit(user_cmd_bufs);
-        }
-        self.queue.submit(Some(encoder.finish()));
-
-        // After this frame's own passes are submitted (so the copy sees
-        // what was actually drawn) but before `frame` is presented and
-        // consumed below — see `capture_screenshot`'s own doc comment.
-        if self.screenshot_requested {
-            self.screenshot_requested = false;
-            let path = self.screenshot_path_draft.trim().to_owned();
-            match self.capture_screenshot(&frame.texture, &path) {
-                Ok(bytes) => {
-                    log::debug!("saved screenshot to {path} ({bytes} bytes)");
-                    self.screenshot_status = SaveStatus::Success(bytes);
-                }
-                Err(err) => {
-                    log::warn!("screenshot to {path} failed: {err}");
-                    self.screenshot_status = SaveStatus::Error(err.to_string());
-                }
+        log::debug!(
+            "renaming tag {old_name:?} -> {new_name:?} on all {} items",
+            self.items.len()
+        );
+        for item in &mut self.items {
+            if item.tag() == old_name {
+                *item.tag_mut() = new_name.clone();
             }
         }
+        if self.hidden_tags.remove(old_name) {
+            self.hidden_tags.insert(new_name.clone());
+        }
+        if let Some(color) = self.custom_colors.remove(old_name) {
+            self.custom_colors.insert(new_name, color);
+        }
+    }
 
-        // `Queue::present` (not dropping `frame`, which would discard
-        // the texture instead of presenting it and eventually stall the
-        // swapchain).
-        self.queue.present(frame);
+    /// Renames one value of property `key` on every item holding it, same
+    /// rules as [`State::rename_tag`].
+    pub(super) fn rename_property_value(&mut self, key: &str, old_value: &str) {
+        let new_value = self
+            .property_value_drafts
+            .get_mut(key)
+            .and_then(|drafts| drafts.remove(old_value))
+            .map(|draft| draft.trim().to_owned())
+            .unwrap_or_default();
+        let taken = self
+            .derived
+            .property_value_counts
+            .get(key)
+            .is_some_and(|values| values.contains_key(&new_value));
+        if new_value.is_empty() || new_value == old_value || taken {
+            return;
+        }
 
-        Ok(())
+        log::debug!(
+            "renaming property {key:?} value {old_value:?} -> {new_value:?} on all {} items",
+            self.items.len()
+        );
+        for item in &mut self.items {
+            if item.properties().get(key).map(String::as_str) == Some(old_value) {
+                item.properties_mut()
+                    .insert(key.to_owned(), new_value.clone());
+            }
+        }
+        if let Some(hidden) = self.hidden_property_values.get_mut(key)
+            && hidden.remove(old_value)
+        {
+            hidden.insert(new_value.clone());
+        }
+        if let Some(colors) = self.property_value_colors.get_mut(key)
+            && let Some(color) = colors.remove(old_value)
+        {
+            colors.insert(new_value, color);
+        }
+    }
+
+    /// Renames property key `old_key` on every item (values kept), moving
+    /// every piece of per-key state along with it. Rejected if the new
+    /// key is blank, unchanged, the reserved "Tag", or already in use.
+    pub(super) fn rename_property_key(&mut self, old_key: &str) {
+        let new_key = self
+            .property_key_drafts
+            .remove(old_key)
+            .map(|draft| draft.trim().to_owned())
+            .unwrap_or_default();
+        if new_key.is_empty()
+            || new_key == old_key
+            || new_key == "Tag"
+            || self.derived.property_value_counts.contains_key(&new_key)
+        {
+            return;
+        }
+
+        log::debug!(
+            "renaming property key {old_key:?} -> {new_key:?} on all {} items",
+            self.items.len()
+        );
+        for item in &mut self.items {
+            if let Some(value) = item.properties_mut().remove(old_key) {
+                item.properties_mut().insert(new_key.clone(), value);
+            }
+        }
+        fn move_key<V>(map: &mut HashMap<String, V>, old_key: &str, new_key: &str) {
+            if let Some(value) = map.remove(old_key) {
+                map.insert(new_key.to_owned(), value);
+            }
+        }
+        move_key(&mut self.hidden_property_values, old_key, &new_key);
+        move_key(&mut self.property_value_colors, old_key, &new_key);
+        move_key(&mut self.property_value_drafts, old_key, &new_key);
+        move_key(&mut self.hidden_numeric_buckets, old_key, &new_key);
+        move_key(&mut self.numeric_bucket_counts, old_key, &new_key);
+        move_key(&mut self.gradient_styles, old_key, &new_key);
+        for selector in [
+            &mut self.color_by_property,
+            &mut self.size_by_property,
+            &mut self.group_by_property,
+        ] {
+            if selector.as_deref() == Some(old_key) {
+                *selector = Some(new_key.clone());
+            }
+        }
+        if self.suggest_property_key == old_key {
+            self.suggest_property_key = new_key;
+        }
+    }
+
+    /// Shows or hides one numeric bucket of `key`.
+    pub(super) fn toggle_bucket(&mut self, key: &str, (low, high): (f64, f64)) {
+        let bits = (low.to_bits(), high.to_bits());
+        let bounds = self
+            .hidden_numeric_buckets
+            .entry(key.to_owned())
+            .or_default();
+        if !bounds.remove(&bits) {
+            bounds.insert(bits);
+        }
+    }
+
+    /// Steps `key`'s target bucket count by `delta`, within
+    /// [`NUMERIC_BUCKET_COUNT_RANGE`].
+    pub(super) fn step_bucket_count(&mut self, key: &str, delta: i32) {
+        let current = self
+            .numeric_bucket_counts
+            .get(key)
+            .copied()
+            .unwrap_or(DEFAULT_NUMERIC_BUCKET_COUNT);
+        let count = current.saturating_add_signed(delta as isize).clamp(
+            *NUMERIC_BUCKET_COUNT_RANGE.start(),
+            *NUMERIC_BUCKET_COUNT_RANGE.end(),
+        );
+        if count == DEFAULT_NUMERIC_BUCKET_COUNT {
+            self.numeric_bucket_counts.remove(key);
+        } else {
+            self.numeric_bucket_counts.insert(key.to_owned(), count);
+        }
+    }
+
+    /// Stores `key`'s gradient style, dropping the entry when it's back
+    /// to the default (the same sparse-entries convention as everywhere
+    /// else per-key state is kept).
+    pub(super) fn set_gradient_style(&mut self, key: &str, style: GradientStyle) {
+        if style == GradientStyle::default() {
+            self.gradient_styles.remove(key);
+        } else {
+            self.gradient_styles.insert(key.to_owned(), style);
+        }
+    }
+
+    /// Duplicates the primary selection and selects the copy — the
+    /// Inspector's "Duplicate" and `Ctrl+D`.
+    pub(super) fn duplicate_selected(&mut self) {
+        let Some(id) = self.selected_id.clone() else {
+            return;
+        };
+        let Some(original) = self.items.iter().find(|item| item.id() == &id).cloned() else {
+            return;
+        };
+        let new_id = fresh_item_id(&self.items, &mut self.next_item_ordinal, "duplicate");
+        let duplicate = duplicate_of(&original, new_id);
+        let dup_id = duplicate.id().clone();
+        log::debug!("duplicated item {id:?} as {dup_id:?}");
+        self.items.push(duplicate);
+        self.select_item(Some(dup_id), false);
+    }
+
+    /// Adds an item from the "Add item" form, then clears the form. Not
+    /// auto-reframed: adding populates the current view rather than
+    /// navigating somewhere new.
+    pub(super) fn add_item_from_form(&mut self) {
+        let form = &self.new_item_form;
+        if form.name.trim().is_empty() || form.tag.trim().is_empty() {
+            return;
+        }
+        let id = fresh_item_id(&self.items, &mut self.next_item_ordinal, "added");
+        let position = Position::new(form.x, form.y, form.z);
+        let item = Item::new(id, form.name.trim(), form.tag.trim(), position);
+        log::debug!("added item {:?} at {:?}", item.name(), position);
+        self.items.push(item);
+        self.new_item_form = NewItemForm::default();
+    }
+
+    /// The selected item, for the Inspector's editor to change in place.
+    pub(super) fn selected_item_mut(&mut self) -> Option<&mut Item> {
+        let id = self.selected_id.as_ref()?;
+        self.items.iter_mut().find(|item| item.id() == id)
+    }
+
+    /// The bulk-edit "Move" button: offsets every multi-selected item,
+    /// then resets the offset so a stray second click doesn't move them
+    /// again.
+    pub(super) fn apply_bulk_move(&mut self) {
+        let BulkEditForm { dx, dy, dz, .. } = self.bulk_edit_form;
+        self.bulk_move_selected(dx, dy, dz);
+        self.bulk_edit_form.dx = 0.0;
+        self.bulk_edit_form.dy = 0.0;
+        self.bulk_edit_form.dz = 0.0;
+    }
+
+    pub(super) fn apply_bulk_tag(&mut self) {
+        let tag = self.bulk_edit_form.tag.trim().to_owned();
+        if !tag.is_empty() {
+            self.bulk_set_tag(&tag);
+        }
+        self.bulk_edit_form.tag.clear();
+    }
+
+    pub(super) fn apply_bulk_property(&mut self) {
+        let key = self.bulk_edit_form.property_key.trim().to_owned();
+        let value = self.bulk_edit_form.property_value.trim().to_owned();
+        if !key.is_empty() {
+            self.bulk_set_property(&key, &value);
+        }
+        self.bulk_edit_form.property_key.clear();
+        self.bulk_edit_form.property_value.clear();
+    }
+
+    /// The Inspector's "Add property" row: adds the drafted key (with its
+    /// value) to the selected item, unless it's blank, the reserved "Tag",
+    /// or already a key. The next [`State::finish_change`] backfills it
+    /// onto every other item.
+    pub(super) fn add_property_from_form(&mut self) {
+        let key = self.new_property_form.key.trim().to_owned();
+        let value = self.new_property_form.value.trim().to_owned();
+        if key.is_empty() || key == "Tag" || self.derived.all_property_keys.contains(&key) {
+            return;
+        }
+        if let Some(item) = self.selected_item_mut() {
+            item.properties_mut().insert(key, value);
+            self.new_property_form = NewPropertyForm::default();
+        }
+    }
+
+    /// Selects the item clicked in the "Items" list: Ctrl+Shift extends
+    /// the multi-selection as a range, Ctrl toggles one row in it, Shift
+    /// picks the comparison item, and a plain click selects.
+    pub(super) fn click_item_row(&mut self, id: ItemId, ctrl: bool, shift: bool) {
+        if ctrl && shift {
+            let order = self.derived.visible_order.clone();
+            self.multi_select_range(id, &order);
+        } else if ctrl {
+            self.multi_select_toggle(id);
+        } else {
+            self.select_item(Some(id), shift);
+        }
+    }
+
+    /// `Ctrl+A`: adds every visible item to the multi-selection.
+    pub(super) fn select_all_visible_items(&mut self) {
+        let order = self.derived.visible_order.clone();
+        self.select_all_visible(&order);
+    }
+
+    pub(super) fn focus_multi(&mut self) {
+        self.focus_on_multi_selected();
+    }
+
+    pub(super) fn delete_multi(&mut self) {
+        self.delete_multi_selected();
+    }
+
+    pub(super) fn clear_multi(&mut self) {
+        self.clear_multi_selection();
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.clear_all_items();
+    }
+}
+
+/// A numeric bucket's display label, e.g. "900 – 1800".
+pub(super) fn bucket_label(bucket: &NumericBucket) -> String {
+    format!(
+        "{} – {}",
+        ui::format_range_bound(bucket.low),
+        ui::format_range_bound(bucket.high)
+    )
+}
+
+/// Where `bucket`'s midpoint falls across the whole observed range
+/// (`0.0` = lowest), by value rather than by rank — so a dropped empty
+/// bucket between two survivors doesn't squeeze their colors together.
+pub(super) fn bucket_gradient_position(buckets: &[NumericBucket], bucket: &NumericBucket) -> f32 {
+    let overall_low = buckets.first().map_or(0.0, |bucket| bucket.low);
+    let overall_high = buckets.last().map_or(0.0, |bucket| bucket.high);
+    let overall_span = overall_high - overall_low;
+    if overall_span <= 0.0 {
+        0.0
+    } else {
+        let midpoint = f64::midpoint(bucket.low, bucket.high);
+        ((midpoint - overall_low) / overall_span) as f32
+    }
+}
+
+fn compute_color_by_colors(
+    color_by_property: Option<&str>,
+    property_value_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    numeric_property_buckets: &BTreeMap<String, Vec<NumericBucket>>,
+    gradient_styles: &HashMap<String, GradientStyle>,
+    property_value_colors: &HashMap<String, HashMap<String, [f32; 3]>>,
+) -> Option<HashMap<String, [f32; 3]>> {
+    let key = color_by_property?;
+    if let Some(buckets) = numeric_property_buckets.get(key) {
+        let overall_low = buckets.first().map_or(0.0, |bucket| bucket.low);
+        let overall_high = buckets.last().map_or(0.0, |bucket| bucket.high);
+        let overall_span = overall_high - overall_low;
+        let style = gradient_styles.get(key).copied().unwrap_or_default();
+        Some(
+            property_value_counts
+                .get(key)
+                .into_iter()
+                .flat_map(|values| values.keys())
+                .filter_map(|value| {
+                    let number: f64 = value.trim().parse().ok()?;
+                    let t = if overall_span <= 0.0 {
+                        0.0
+                    } else {
+                        ((number - overall_low) / overall_span) as f32
+                    };
+                    Some((
+                        value.clone(),
+                        gradient_color(apply_contrast(t, style.contrast), style.low, style.high),
+                    ))
+                })
+                .collect(),
+        )
+    } else {
+        let overrides = property_value_colors.get(key);
+        Some(
+            property_value_counts
+                .get(key)
+                .into_iter()
+                .flat_map(|values| values.keys())
+                .map(|value| {
+                    let color = overrides
+                        .and_then(|colors| colors.get(value))
+                        .copied()
+                        .unwrap_or_else(|| tag_color(value));
+                    (value.clone(), color)
+                })
+                .collect(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prefers_fifo_when_available() {
-        let supported = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo];
-        assert_eq!(
-            select_present_mode(&supported),
-            Some(wgpu::PresentMode::Fifo)
-        );
-    }
-
-    #[test]
-    fn falls_back_through_preference_order() {
-        let supported = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate];
-        assert_eq!(
-            select_present_mode(&supported),
-            Some(wgpu::PresentMode::Mailbox)
-        );
-    }
-
-    #[test]
-    fn returns_none_for_empty_input() {
-        assert_eq!(select_present_mode(&[]), None);
-    }
 
     #[test]
     fn ray_sphere_hit_finds_a_sphere_straight_ahead() {

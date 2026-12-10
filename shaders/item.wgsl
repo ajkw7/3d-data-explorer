@@ -43,6 +43,9 @@ struct VertexOutput {
 
     @location(1)
     color: vec3<f32>,
+
+    @location(2)
+    local_position: vec3<f32>,
 };
 
 @vertex
@@ -54,15 +57,32 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     out.clip_position = camera.view_proj * vec4<f32>(world_position, 1.0);
     out.world_position = world_position;
     out.color = input.color;
+    out.local_position = input.position;
 
     return out;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let normal = normalize(cross(dpdx(input.world_position), dpdy(input.world_position)));
-    let light_dir = normalize(vec3<f32>(0.4, 0.8, 0.5));
-    let shade = clamp(dot(normal, light_dir), 0.35, 1.0);
+    // In wgpu (Y-down framebuffer, right-handed world space),
+    // cross(dpdy, dpdx) points outward from the cube face.
+    let normal = normalize(cross(dpdy(input.world_position), dpdx(input.world_position)));
+    let key_dir = normalize(vec3<f32>(0.45, 0.82, 0.36));
+    let fill_dir = normalize(vec3<f32>(-0.6, 0.2, -0.75));
+    let key = max(dot(normal, key_dir), 0.0) * 0.52;
+    let fill = max(dot(normal, fill_dir), 0.0) * 0.16;
+    let hemi = mix(0.32, 0.46, normal.y * 0.5 + 0.5);
+
+    // Subtle anti-aliased edge crease so adjacent/clustered cubes read cleanly.
+    let p = abs(input.local_position);
+    let half_extent = max(p.x, max(p.y, p.z));
+    let uv = p / max(half_extent, 1e-5);
+    let second = max(min(uv.x, uv.y), min(max(uv.x, uv.y), uv.z));
+    let fw = max(fwidth(second), 0.01);
+    let edge = smoothstep(1.0 - max(0.06, fw * 1.4), 1.0, second);
+    let edge_strength = clamp(1.0 - fw * 2.0, 0.0, 1.0) * 0.14;
+
+    let shade = clamp(hemi + key + fill, 0.28, 1.05) * (1.0 - edge * edge_strength);
 
     return vec4<f32>(input.color * shade, 1.0);
 }

@@ -53,13 +53,9 @@ pub enum ItemMapError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RendererError {
-    /// The OS windowing system rejected window creation.
-    #[error("failed to create window")]
-    WindowCreation(#[from] winit::error::OsError),
-
-    /// The `winit` event loop couldn't be started or exited abnormally.
-    #[error("failed to start or run the event loop")]
-    EventLoop(#[from] winit::error::EventLoopError),
+    /// The `iced` application or windowing system exited with an error.
+    #[error("failed to run the viewer window: {0}")]
+    Windowing(String),
 
     /// The GPU surface couldn't be created for the window.
     #[error("failed to create rendering surface: {0}")]

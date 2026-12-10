@@ -1,0 +1,9 @@
+3D Data Explorer
+Copyright 2026 ajkw7
+
+This product includes software developed by ajkw7
+(https://github.com/ajkw7/3d-data-explorer).
+
+Portions of the camera, window event loop, and GPU render-pass setup were
+adapted from net-toolkit (https://github.com/ajkw7/net-toolkit), also
+developed by ajkw7.

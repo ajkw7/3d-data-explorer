@@ -266,6 +266,20 @@ impl Camera {
         self.look_at.target()
     }
 
+    /// Vertical field of view, in degrees.
+    pub fn fovy_deg(&self) -> f32 {
+        self.fovy
+    }
+
+    /// Updates the near/far clip planes (clamped to a valid range).
+    pub fn set_clip_planes(&mut self, znear: f32, zfar: f32) {
+        let znear = znear.max(1e-3);
+        let zfar = zfar.max(znear + 1e-3);
+        self.znear = znear;
+        self.zfar = zfar;
+        self.update();
+    }
+
     /// Moves the eye to `position`, keeping the current look-at target.
     pub fn set_position(&mut self, position: Vec3) {
         self.look_at = LookAt::new(position, self.look_at.target());
@@ -311,6 +325,25 @@ impl Camera {
         self.set_position(target + direction * new_radius);
     }
 
+    /// Translates both the eye and look-at target along the camera's own
+    /// right and up axes — orbit-mode panning.
+    pub fn pan(&mut self, delta_right: f32, delta_up: f32) {
+        let position = self.look_at.position();
+        let target = self.look_at.target();
+        let forward = (target - position).normalize_or_zero();
+        let horizontal_cross = forward.cross(self.up);
+        let right = if horizontal_cross.length() < 1e-4 {
+            Vec3::X
+        } else {
+            horizontal_cross.normalize()
+        };
+        let cam_up = right.cross(forward).normalize_or_zero();
+        let offset = right * delta_right + cam_up * delta_up;
+
+        self.look_at = LookAt::new(position + offset, target + offset);
+        self.update();
+    }
+
     /// Rotates the view direction in place — free-fly "mouse look". Unlike
     /// [`Camera::orbit`], the eye doesn't move, only the facing direction.
     pub fn look(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
@@ -349,7 +382,7 @@ impl Camera {
 
     /// Projects a world-space point to pixel coordinates within a
     /// `viewport_size` window (origin top-left, `+y` down — matching
-    /// winit's cursor coordinates). `None` if the point is behind the
+    /// iced's cursor coordinates). `None` if the point is behind the
     /// camera (nothing sane to project).
     pub fn project_to_screen(&self, world: Vec3, viewport_size: (f32, f32)) -> Option<(f32, f32)> {
         let view_proj = Mat4::from_cols_array_2d(&self.uniform.view_proj);
@@ -640,5 +673,24 @@ mod tests {
         let closest = origin + direction * t;
 
         assert!((closest - world_point).length() < 1e-2);
+    }
+
+    #[test]
+    fn pan_translates_position_and_target_equally_preserving_view_direction() {
+        let mut camera = Camera::with_config(
+            AspectRatio::new(1.0, 1.0),
+            CameraConfig {
+                initial_position: Vec3::new(0.0, 0.0, 10.0),
+                initial_target: Vec3::ZERO,
+                ..CameraConfig::default()
+            },
+        );
+        let dir_before = camera.target() - camera.position();
+
+        camera.pan(2.5, -1.5);
+
+        assert!((camera.position() - Vec3::new(2.5, -1.5, 10.0)).length() < 1e-4);
+        assert!((camera.target() - Vec3::new(2.5, -1.5, 0.0)).length() < 1e-4);
+        assert!((camera.target() - camera.position() - dir_before).length() < 1e-4);
     }
 }
