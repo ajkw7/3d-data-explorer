@@ -57,20 +57,29 @@ impl BoundingBox {
     /// The midpoint between [`BoundingBox::min`] and [`BoundingBox::max`].
     pub fn center(self) -> [f32; 3] {
         [
-            (self.min.x + self.max.x) / 2.0,
-            (self.min.y + self.max.y) / 2.0,
-            (self.min.z + self.max.z) / 2.0,
+            midpoint(self.min.x, self.max.x),
+            midpoint(self.min.y, self.max.y),
+            midpoint(self.min.z, self.max.z),
         ]
     }
 
     /// Half the diagonal of the box — a sane "how far back does a
     /// camera need to be" measure for framing the whole thing.
     pub fn radius(self) -> f32 {
-        let dx = self.max.x - self.min.x;
-        let dy = self.max.y - self.min.y;
-        let dz = self.max.z - self.min.z;
-        (dx * dx + dy * dy + dz * dz).sqrt() / 2.0
+        // Do the subtraction and length calculation in f64: finite f32
+        // endpoints can still have a difference or squared length that
+        // overflows f32 (for example, corners at +/-1e30).
+        let dx = self.max.x as f64 - self.min.x as f64;
+        let dy = self.max.y as f64 - self.min.y as f64;
+        let dz = self.max.z as f64 - self.min.z as f64;
+        ((dx.hypot(dy).hypot(dz) / 2.0).min(f32::MAX as f64)) as f32
     }
+}
+
+fn midpoint(min: f32, max: f32) -> f32 {
+    // Adding two same-sign, large finite f32 values can overflow before
+    // halving. Their f64 midpoint is always within the original bounds.
+    ((min as f64 + max as f64) / 2.0) as f32
 }
 
 /// A unique item identifier.
@@ -434,6 +443,32 @@ pub fn bounding_box_of(positions: impl IntoIterator<Item = Position>) -> Option<
 /// can't force unbounded allocation.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
+const CSV_PROPERTY_PREFIX: &str = "__dcv_property__:";
+
+fn is_csv_fixed_column(name: &str) -> bool {
+    matches!(name, "id" | "name" | "tag" | "x" | "y" | "z" | "links")
+}
+
+/// Keeps arbitrary property names distinct from the fixed CSV columns.
+/// Prefix-shaped keys are escaped too, so encoding remains reversible.
+fn csv_property_header(key: &str) -> String {
+    if is_csv_fixed_column(key) || key.starts_with(CSV_PROPERTY_PREFIX) {
+        format!("{CSV_PROPERTY_PREFIX}{key}")
+    } else {
+        key.to_owned()
+    }
+}
+
+/// Decodes a property column header, or returns `None` for a fixed field.
+fn csv_property_key(header: &str) -> Option<String> {
+    if let Some(key) = header.strip_prefix(CSV_PROPERTY_PREFIX) {
+        Some(key.to_owned())
+    } else if is_csv_fixed_column(header) {
+        None
+    } else {
+        Some(header.to_owned())
+    }
+}
 
 /// A sparse collection of items, keyed by [`ItemId`]: pushing a second
 /// item under an already-used id overwrites the first.
@@ -540,8 +575,11 @@ impl ItemMap {
         let file = File::create(path)?;
         let mut writer = csv::Writer::from_writer(BufWriter::new(file));
 
-        let mut header: Vec<&str> = vec!["id", "name", "tag", "x", "y", "z", "links"];
-        header.extend(property_keys.iter().copied());
+        let mut header: Vec<String> = ["id", "name", "tag", "x", "y", "z", "links"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        header.extend(property_keys.iter().map(|key| csv_property_header(key)));
         writer
             .write_record(&header)
             .map_err(ItemMapError::EncodeCsv)?;
@@ -611,10 +649,10 @@ impl ItemMap {
         let y_col = column("y");
         let z_col = column("z");
         let links_col = column("links");
-        let property_cols: Vec<(usize, &str)> = headers
+        let property_cols: Vec<(usize, String)> = headers
             .iter()
             .enumerate()
-            .filter(|(_, name)| !matches!(*name, "id" | "name" | "tag" | "x" | "y" | "z" | "links"))
+            .filter_map(|(index, name)| csv_property_key(name).map(|key| (index, key)))
             .collect();
 
         let parse_axis = |column: Option<usize>, record: &csv::StringRecord| -> f32 {
@@ -653,8 +691,8 @@ impl ItemMap {
                 }
             }
 
-            for &(index, key) in &property_cols {
-                if let Some(value) = record.get(index)
+            for (index, key) in &property_cols {
+                if let Some(value) = record.get(*index)
                     && !value.is_empty()
                 {
                     item = item.with_property(key, value);
@@ -678,7 +716,8 @@ impl ItemMap {
 // editing `data/items.json` expects to see.
 impl Serialize for ItemMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let items: Vec<&Item> = self.items.values().collect();
+        let mut items: Vec<&Item> = self.items.values().collect();
+        items.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
         items.serialize(serializer)
     }
 }
@@ -1068,5 +1107,19 @@ mod tests {
     #[test]
     fn tag_color_differs_for_different_tags() {
         assert_ne!(tag_color("Rust"), tag_color("Python"));
+    }
+
+    #[test]
+    fn item_map_json_serialization_is_sorted_by_id() {
+        let mut map = ItemMap::new();
+        map.push(Item::new("c", "C", "Rust", Position::new(0.0, 0.0, 0.0)));
+        map.push(Item::new("a", "A", "Rust", Position::new(1.0, 0.0, 0.0)));
+        map.push(Item::new("b", "B", "Rust", Position::new(2.0, 0.0, 0.0)));
+
+        let json = serde_json::to_string(&map).unwrap();
+        let pos_a = json.find("\"id\":\"a\"").unwrap();
+        let pos_b = json.find("\"id\":\"b\"").unwrap();
+        let pos_c = json.find("\"id\":\"c\"").unwrap();
+        assert!(pos_a < pos_b && pos_b < pos_c);
     }
 }

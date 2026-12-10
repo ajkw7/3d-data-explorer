@@ -191,25 +191,25 @@ fn call_ollama(host: &str, model: &str, system: &str, prompt: &str) -> Result<St
     let body_json =
         serde_json::to_string(&body).map_err(|err| OllamaError::Request(err.to_string()))?;
 
-    let outcome = ureq::post(&url)
-        .set("Content-Type", "application/json")
-        .timeout(REQUEST_TIMEOUT)
-        .send_string(&body_json);
-
-    let response = match outcome {
-        Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            return Err(OllamaError::Http { status, body });
-        }
-        Err(ureq::Error::Transport(transport)) => {
-            return Err(OllamaError::Request(transport.to_string()));
-        }
-    };
-
-    let text = response
-        .into_string()
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut response = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(body_json.as_str())
         .map_err(|err| OllamaError::Request(err.to_string()))?;
+
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| OllamaError::Request(err.to_string()))?;
+    if !(200..300).contains(&status) {
+        return Err(OllamaError::Http { status, body: text });
+    }
     let envelope: GenerateResponse = serde_json::from_str(&text).map_err(|err| {
         OllamaError::InvalidEnvelope(format!("{err} (response: {})", truncate(&text, 300)))
     })?;

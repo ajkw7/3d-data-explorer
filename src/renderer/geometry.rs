@@ -323,22 +323,33 @@ pub fn build_connection_lines(
     hidden_property_values: &HashMap<String, HashSet<String>>,
     search_query: &str,
 ) -> Vec<LineVertex> {
-    let visible_by_id: HashMap<&ItemId, &Item> = filter_visible(
+    let visible: Vec<&Item> = filter_visible(
         items,
         filter,
         hidden_tags,
         hidden_property_values,
         search_query,
     )
-    .map(|item| (item.id(), item))
     .collect();
+    let visible_by_id: HashMap<&ItemId, &Item> =
+        visible.iter().map(|item| (item.id(), *item)).collect();
 
+    let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
     let mut lines = Vec::new();
-    for item in visible_by_id.values() {
+    for item in visible {
         for target_id in item.links() {
             let Some(target) = visible_by_id.get(target_id) else {
                 continue;
             };
+            let a = item.id().as_str();
+            let b = target.id().as_str();
+            if a == b {
+                continue;
+            }
+            let pair = if a <= b { (a, b) } else { (b, a) };
+            if !seen_pairs.insert(pair) {
+                continue;
+            }
             lines.push(LineVertex {
                 position: item.position().as_array(),
                 color: CONNECTION_COLOR,
@@ -405,6 +416,28 @@ pub fn build_group_boxes(
     search_query: &str,
     group_by: GroupBy<'_>,
 ) -> Vec<LineVertex> {
+    build_group_boxes_with_padding(
+        items,
+        filter,
+        hidden_tags,
+        hidden_property_values,
+        search_query,
+        group_by,
+        GROUP_BOX_PADDING,
+    )
+}
+
+/// Same as [`build_group_boxes`], with an explicit world-space `padding`
+/// so callers can scale enclosure padding alongside `cube_scale`.
+pub(crate) fn build_group_boxes_with_padding(
+    items: &[Item],
+    filter: RegionFilter,
+    hidden_tags: &HashSet<String>,
+    hidden_property_values: &HashMap<String, HashSet<String>>,
+    search_query: &str,
+    group_by: GroupBy<'_>,
+    padding: f32,
+) -> Vec<LineVertex> {
     let Some((key, colors, bucket_of_value)) = group_by else {
         return Vec::new();
     };
@@ -442,14 +475,14 @@ pub fn build_group_boxes(
             .copied()
             .unwrap_or_else(|| tag_color(group));
         let min = [
-            bbox.min.x - GROUP_BOX_PADDING,
-            bbox.min.y - GROUP_BOX_PADDING,
-            bbox.min.z - GROUP_BOX_PADDING,
+            bbox.min.x - padding,
+            bbox.min.y - padding,
+            bbox.min.z - padding,
         ];
         let max = [
-            bbox.max.x + GROUP_BOX_PADDING,
-            bbox.max.y + GROUP_BOX_PADDING,
-            bbox.max.z + GROUP_BOX_PADDING,
+            bbox.max.x + padding,
+            bbox.max.y + padding,
+            bbox.max.z + padding,
         ];
         lines.extend(bounding_box_wireframe(min, max, color));
     }
@@ -718,7 +751,91 @@ pub fn build_compass_lines(reach: f32, filter: RegionFilter) -> Vec<LineVertex> 
     lines
 }
 
-/// Which arm of [`build_compass_lines`] a label sits at. Carries no
+/// Subtle ground reference grid on `y = 0` inside active quadrants plus
+/// small axis tick marks at regular intervals for spatial orientation.
+pub(crate) fn build_ground_grid_lines(
+    reach: f32,
+    filter: RegionFilter,
+    dark_mode: bool,
+) -> Vec<LineVertex> {
+    let reach = reach.max(1.0);
+    let half_extent = reach * 0.85;
+    let grid_color = if dark_mode {
+        [0.14, 0.16, 0.20]
+    } else {
+        [0.76, 0.78, 0.82]
+    };
+    let tick_color = if dark_mode {
+        [0.24, 0.27, 0.33]
+    } else {
+        [0.62, 0.65, 0.71]
+    };
+
+    let mut lines = Vec::new();
+    const SUBDIVISIONS: usize = 4;
+
+    let mut push_segment = |a: [f32; 3], b: [f32; 3], color: [f32; 3]| {
+        lines.push(LineVertex { position: a, color });
+        lines.push(LineVertex { position: b, color });
+    };
+
+    let quadrants = [
+        (filter.north_east, 1.0_f32, 1.0_f32),
+        (filter.north_west, -1.0_f32, 1.0_f32),
+        (filter.south_east, 1.0_f32, -1.0_f32),
+        (filter.south_west, -1.0_f32, -1.0_f32),
+    ];
+
+    for (active, sx, sz) in quadrants {
+        if !active {
+            continue;
+        }
+        let x_far = sx * half_extent;
+        let z_far = sz * half_extent;
+        for step in 1..SUBDIVISIONS {
+            let t = step as f32 / SUBDIVISIONS as f32;
+            let x = sx * half_extent * t;
+            let z = sz * half_extent * t;
+            push_segment([x, 0.0, 0.0], [x, 0.0, z_far], grid_color);
+            push_segment([0.0, 0.0, z], [x_far, 0.0, z], grid_color);
+        }
+    }
+
+    // Small perpendicular tick marks on active axes at half-extent and outer boundary.
+    let tick = (reach * 0.025).max(0.12);
+    let east_active = filter.north_east || filter.south_east;
+    let west_active = filter.north_west || filter.south_west;
+    let north_active = filter.north_east || filter.north_west;
+    let south_active = filter.south_east || filter.south_west;
+
+    for (active, sx) in [(east_active, 1.0_f32), (west_active, -1.0_f32)] {
+        if active {
+            for frac in [0.5_f32, 1.0] {
+                let x = sx * half_extent * frac;
+                push_segment([x, 0.0, -tick], [x, 0.0, tick], tick_color);
+            }
+        }
+    }
+    for (active, sz) in [(north_active, 1.0_f32), (south_active, -1.0_f32)] {
+        if active {
+            for frac in [0.5_f32, 1.0] {
+                let z = sz * half_extent * frac;
+                push_segment([-tick, 0.0, z], [tick, 0.0, z], tick_color);
+            }
+        }
+    }
+    let y_extent = reach * 0.6;
+    for (active, sy) in [(filter.up, 1.0_f32), (filter.down, -1.0_f32)] {
+        if active {
+            for frac in [0.5_f32, 1.0] {
+                let y = sy * y_extent * frac;
+                push_segment([-tick, y, 0.0], [tick, y, 0.0], tick_color);
+            }
+        }
+    }
+
+    lines
+}
 /// text of its own — the actual display string is a caller-editable
 /// [`crate::model::AxisLabels`] field, looked up by direction, since
 /// axis names are runtime-editable rather than fixed.
@@ -1487,5 +1604,26 @@ mod tests {
     fn cube_wireframe_produces_twelve_edges() {
         let lines = cube_wireframe([1.0, 2.0, 3.0], 0.5, [1.0, 1.0, 1.0]);
         assert_eq!(lines.len(), 24);
+    }
+
+    #[test]
+    fn ground_grid_lines_only_emits_segments_in_active_quadrants() {
+        let filter = RegionFilter {
+            north_east: true,
+            north_west: false,
+            south_east: false,
+            south_west: false,
+            up: true,
+            down: false,
+        };
+        let lines = build_ground_grid_lines(10.0, filter, true);
+        assert!(!lines.is_empty());
+        // Grid lines lie on y = 0; only axis ticks on +Y have y > 0.
+        // No vertex should enter the negative X or negative Z quadrants beyond the tiny axis tick.
+        for v in &lines {
+            assert!(v.position[0] >= -0.5);
+            assert!(v.position[2] >= -0.5);
+            assert!(v.position[1] >= 0.0);
+        }
     }
 }

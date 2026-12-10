@@ -1,7 +1,7 @@
 //! `dcv` renders items — each with a name, a short tag, a
 //! world position, and free-form properties — as a colored 3D voxel-ish
 //! map with an actual 3D compass rose, using `wgpu` for GPU rendering
-//! and `winit` for windowing. The camera and window-loop plumbing are
+//! and `iced` for the window and panels. The camera and render plumbing are
 //! adapted from `net_rf_mapper`'s RF voxel viewer.
 //!
 //! # Quick start
@@ -54,7 +54,7 @@
 //!   until closed, auto-framing the camera to the data on load, then
 //!   returns the final items (including any live edits) to the caller.
 //!   Every floating panel is collapsible, one consistent "▼"/"▶"
-//!   convention throughout (egui remembers each one's state for the
+//!   convention throughout (each one's state is remembered for the
 //!   session); the less-frequently-reached-for ones ("Tags",
 //!   "Properties", "Settings", "Bookmarks") start collapsed so the
 //!   initial view isn't wall-to-wall panels, and "Axis Labels" starts
@@ -70,8 +70,8 @@
 //!   has to pass every one of these to be drawn/pickable/labeled, and
 //!   the "Items" panel lists that same filtered set by name for
 //!   selecting one directly. Camera defaults to orbit
-//!   (left-drag, scroll to zoom); `F` toggles free-fly (mouse-look with
-//!   cursor grabbed, WASD + Space / Left-Shift to move, scroll to adjust
+//!   (left-drag, scroll to zoom); `F` toggles free-fly (left-drag to look
+//!   around, WASD + Space / Left-Shift to move, scroll to adjust
 //!   fly speed); `R` smoothly reframes on the currently-visible items
 //!   (also done automatically whenever the region filter change hides
 //!   something that was visible a moment ago, so filtering down to — or
@@ -79,7 +79,7 @@
 //!   tag or property-value visibility toggle, and typing in Search
 //!   deliberately don't trigger this, since none of them are navigating
 //!   to a new view, just decluttering or growing the current one); `F11`
-//!   toggles borderless fullscreen; `H` toggles a "Help" panel listing
+//!   toggles fullscreen; `H` toggles a "Help" panel listing
 //!   every shortcut; `Ctrl+S` saves to
 //!   [`renderer::RenderConfig::save_path`], if one was configured, and
 //!   "Settings" can also export just the currently-filtered items to
@@ -127,20 +127,7 @@
 //!   independently toggle the floating item name labels, the compass
 //!   rose, and connections, for a decluttered or pure item-cloud view,
 //!   and its "Cube size" slider scales every item cube (and its pick
-//!   radius/selection outline to match). Every text field guards against
-//!   a click leaving behind an accidental selection: `egui::TextEdit`'s
-//!   own default treats *any* pointer movement between press and
-//!   release — including unavoidable sub-pixel jitter — as a drag,
-//!   continuously extending the selection; while the movement is still
-//!   small enough to be a click, this collapses it back to a plain
-//!   cursor every frame the button is down, so an ordinary click never
-//!   leaves a stray highlight, while a real click-and-drag still selects
-//!   text completely normally once the movement is clearly deliberate.
-//!   Plain text — window titles, hint text, "Items" rows, counts,
-//!   checkbox captions, effectively everything that isn't a `TextEdit` —
-//!   is never drag-selectable either, unlike egui's own default: that's
-//!   disabled once, globally, at startup, since none of this app's own
-//!   labels are meant to be copied that way.
+//!   radius/selection outline to match).
 //! - The renderer's own "Settings" panel can generate a whole new set of
 //!   items with a local [Ollama](https://ollama.com) model, given a
 //!   text description of the graph to build — see [`ollama::generate_graph`]

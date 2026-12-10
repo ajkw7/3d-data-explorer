@@ -9,7 +9,9 @@ pub(crate) struct DepthTexture {
     /// View onto the depth texture, bound as the pipeline's depth
     /// attachment.
     pub view: wgpu::TextureView,
-    sample_count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub sample_count: u32,
 }
 
 impl DepthTexture {
@@ -17,16 +19,14 @@ impl DepthTexture {
     /// `DepthStencilState` can never disagree on the depth format.
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
-    pub fn new(
-        device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-        sample_count: u32,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32, sample_count: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Depth Texture"),
             size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -39,12 +39,18 @@ impl DepthTexture {
 
         Self {
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            width,
+            height,
             sample_count,
         }
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
-        *self = Self::new(device, config, self.sample_count);
+    pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.width != width || self.height != height {
+            *self = Self::new(device, width, height, self.sample_count);
+        }
     }
 }
 
@@ -53,27 +59,34 @@ impl DepthTexture {
 /// separately tracking a sample count.
 pub(crate) struct MsaaTarget {
     pub view: Option<wgpu::TextureView>,
-    sample_count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: wgpu::TextureFormat,
+    pub sample_count: u32,
 }
 
 impl MsaaTarget {
     pub fn new(
         device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let view = (sample_count > 1).then(|| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("MSAA Color Target"),
                 size: wgpu::Extent3d {
-                    width: config.width,
-                    height: config.height,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
-                format: config.format,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
@@ -81,11 +94,27 @@ impl MsaaTarget {
             texture.create_view(&wgpu::TextureViewDescriptor::default())
         });
 
-        Self { view, sample_count }
+        Self {
+            view,
+            width,
+            height,
+            format,
+            sample_count,
+        }
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
-        *self = Self::new(device, config, self.sample_count);
+    pub fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.width != width || self.height != height || self.format != format {
+            *self = Self::new(device, width, height, format, self.sample_count);
+        }
     }
 }
 
@@ -115,8 +144,8 @@ pub(crate) fn create_item_pipeline(
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Item Pipeline Layout"),
-        bind_group_layouts: &[Some(camera_layout)],
-        immediate_size: 0,
+        bind_group_layouts: &[camera_layout],
+        push_constant_ranges: &[],
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -125,7 +154,7 @@ pub(crate) fn create_item_pipeline(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[Some(Vertex::layout()), Some(Instance::layout())],
+            buffers: &[Vertex::layout(), Instance::layout()],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -141,8 +170,8 @@ pub(crate) fn create_item_pipeline(
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DepthTexture::FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -151,7 +180,7 @@ pub(crate) fn create_item_pipeline(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        multiview_mask: None,
+        multiview: None,
         cache: None,
     })
 }
@@ -167,8 +196,8 @@ pub(crate) fn create_line_pipeline(
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Line Pipeline Layout"),
-        bind_group_layouts: &[Some(camera_layout)],
-        immediate_size: 0,
+        bind_group_layouts: &[camera_layout],
+        push_constant_ranges: &[],
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -177,7 +206,7 @@ pub(crate) fn create_line_pipeline(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[Some(LineVertex::layout())],
+            buffers: &[LineVertex::layout()],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -196,8 +225,8 @@ pub(crate) fn create_line_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DepthTexture::FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -206,7 +235,7 @@ pub(crate) fn create_line_pipeline(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        multiview_mask: None,
+        multiview: None,
         cache: None,
     })
 }

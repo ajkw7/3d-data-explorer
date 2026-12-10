@@ -43,7 +43,10 @@ fn main() -> anyhow::Result<()> {
         "          Settings panel (bottom-right) can generate a graph via a local Ollama server"
     );
     if save_path.is_some() {
-        println!("          Ctrl+S, or the Settings panel's Save button, saves changes back to");
+        let save_shortcut = "Ctrl+S";
+        println!(
+            "          {save_shortcut}, or the Settings panel's Save button, saves changes back to"
+        );
         println!("          {}", args.items.display());
     }
 
@@ -120,7 +123,7 @@ fn load_map(items_path: &Path) -> anyhow::Result<(ItemMap, String, Option<PathBu
         };
         return Ok((
             map,
-            "dcv — Item Map".to_owned(),
+            "3D Data Explorer — Item Map".to_owned(),
             Some(items_path.to_owned()),
         ));
     }
@@ -128,7 +131,7 @@ fn load_map(items_path: &Path) -> anyhow::Result<(ItemMap, String, Option<PathBu
     print_demo_banner();
     Ok((
         synthetic_demo_map(),
-        "dcv — DEMO DATA (not real items)".to_owned(),
+        "3D Data Explorer — Demo Data".to_owned(),
         None,
     ))
 }
