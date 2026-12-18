@@ -125,6 +125,7 @@ pub fn run(
     iced::application(boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
+        .default_font(iced::Font::with_name("Segoe UI Variable"))
         .subscription(App::subscription)
         .window_size(window_size)
         .exit_on_close_request(false)

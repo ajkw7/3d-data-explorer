@@ -65,11 +65,16 @@ impl LookAt {
     pub fn new(position: Vec3, target: Vec3) -> Self {
         let offset = position - target;
 
-        if offset.length() < Self::MIN_DISTANCE {
-            let nudged = target + Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0);
+        if !offset.is_finite() || offset.length() < Self::MIN_DISTANCE {
+            let safe_target = if target.is_finite() {
+                target
+            } else {
+                Vec3::ZERO
+            };
+            let nudged = safe_target + Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0);
             return Self {
                 position: nudged,
-                target,
+                target: safe_target,
             };
         }
 
@@ -198,10 +203,13 @@ impl Camera {
         let target = Vec3::new(center[0], center[1], center[2]);
 
         let radius = bbox.radius();
-        let distance = (radius * 2.5).max(1.0);
+        let distance = (f64::from(radius) * 2.5).clamp(1.0, 1e15) as f32;
         let direction = Vec3::new(1.0, 1.0, 1.0).normalize();
 
-        let zfar = (distance + radius * 2.0).max(Self::MAX_ORBIT_RADIUS) * 1.1;
+        let zfar = (((f64::from(distance) + f64::from(radius) * 2.0)
+            .max(f64::from(Self::MAX_ORBIT_RADIUS)))
+            * 1.1)
+            .min(1e16) as f32;
         let znear = (distance * 1e-4).clamp(1e-3, 0.1);
 
         Self::with_config(
@@ -692,5 +700,19 @@ mod tests {
         assert!((camera.position() - Vec3::new(2.5, -1.5, 10.0)).length() < 1e-4);
         assert!((camera.target() - Vec3::new(2.5, -1.5, 0.0)).length() < 1e-4);
         assert!((camera.target() - camera.position() - dir_before).length() < 1e-4);
+    }
+
+    #[test]
+    fn framing_extreme_bounding_box_stays_finite() {
+        let bbox = BoundingBox {
+            min: Position::new(-1e38, -1e38, -1e38),
+            max: Position::new(1e38, 1e38, 1e38),
+        };
+        let camera = Camera::framing(AspectRatio::new(16.0, 9.0), bbox);
+        assert!(camera.position().is_finite());
+        assert!(camera.target().is_finite());
+        for col in camera.uniform().view_proj {
+            assert!(col.iter().all(|v| v.is_finite()));
+        }
     }
 }

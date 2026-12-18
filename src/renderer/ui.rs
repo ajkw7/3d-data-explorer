@@ -119,33 +119,34 @@ impl UiState {
     }
 }
 
-/// The app's light or dark theme, using the macOS system accent colors.
+/// The app's light or dark theme: Windows 11 (design-lab-iced "Windows 11").
 pub(super) fn theme(dark_mode: bool) -> Theme {
-    if dark_mode {
-        Theme::custom(
-            "dcv dark".to_owned(),
+    let (name, palette) = if dark_mode {
+        (
+            "Windows 11 Dark",
             theme::Palette {
-                background: Color::from_rgb8(28, 28, 30),
-                text: Color::from_rgb8(245, 245, 247),
-                primary: Color::from_rgb8(10, 132, 255),
-                success: Color::from_rgb8(48, 209, 88),
-                warning: Color::from_rgb8(255, 174, 56),
-                danger: Color::from_rgb8(255, 69, 58),
+                background: Color::from_rgb8(0x20, 0x20, 0x20),
+                text: Color::from_rgb8(255, 255, 255),
+                primary: Color::from_rgb8(0x1b, 0x6a, 0x82),
+                success: Color::from_rgb8(0x6c, 0xcb, 0x5f),
+                warning: Color::from_rgb8(0xfc, 0xe1, 0x00),
+                danger: Color::from_rgb8(0xff, 0x99, 0xa4),
             },
         )
     } else {
-        Theme::custom(
-            "dcv light".to_owned(),
+        (
+            "Windows 11 Light",
             theme::Palette {
-                background: Color::from_rgb8(242, 242, 247),
-                text: Color::from_rgb8(28, 28, 30),
-                primary: Color::from_rgb8(0, 122, 255),
-                success: Color::from_rgb8(52, 199, 89),
-                warning: Color::from_rgb8(255, 159, 10),
-                danger: Color::from_rgb8(255, 59, 48),
+                background: Color::from_rgb8(0xf3, 0xf3, 0xf3),
+                text: Color::from_rgb8(0x1a, 0x1a, 0x1a),
+                primary: Color::from_rgb8(0x1b, 0x6a, 0x82),
+                success: Color::from_rgb8(0x0f, 0x7b, 0x0f),
+                warning: Color::from_rgb8(0x9d, 0x5d, 0x00),
+                danger: Color::from_rgb8(0xc4, 0x2b, 0x1c),
             },
         )
-    }
+    };
+    Theme::custom(name.to_owned(), palette)
 }
 
 /// A stored color as it should be painted: colors are kept as *linear*
@@ -168,7 +169,7 @@ fn panel_style(theme: &Theme) -> container::Style {
     let dark = is_dark(theme);
     let palette = theme.palette();
     let surface = if dark {
-        Color::from_rgb8(44, 44, 46)
+        Color::from_rgb8(0x2b, 0x2b, 0x2b)
     } else {
         Color::from_rgb8(255, 255, 255)
     };
@@ -177,12 +178,12 @@ fn panel_style(theme: &Theme) -> container::Style {
         text_color: Some(palette.text),
         border: Border {
             color: if dark {
-                Color::from_rgb8(72, 72, 74)
+                Color::from_rgb8(0x3a, 0x3a, 0x3a)
             } else {
-                Color::from_rgb8(225, 225, 230)
+                Color::from_rgb8(0xe0, 0xe0, 0xe0)
             },
             width: 0.75,
-            radius: 12.0.into(),
+            radius: 8.0.into(),
         },
         shadow: Shadow {
             color: Color::from_rgba8(0, 0, 0, if dark { 0.28 } else { 0.12 }),
@@ -405,7 +406,7 @@ fn color_button<'a>(color: [f32; 3], target: ColorTarget) -> El<'a> {
                     theme.palette().text.scale_alpha(0.25)
                 },
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 8.0.into(),
             },
             ..button::Style::default()
         })
