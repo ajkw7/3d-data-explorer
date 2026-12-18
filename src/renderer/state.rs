@@ -952,7 +952,12 @@ pub(super) fn numeric_buckets_for(
         .map(|(n, ..)| *n)
         .fold(f64::NEG_INFINITY, f64::max);
 
-    let step = nice_step(max - min, target_bucket_count);
+    let range = max - min;
+    if !range.is_finite() {
+        return None;
+    }
+
+    let step = nice_step(range, target_bucket_count);
     let low_start = (min / step).floor() * step;
     let bucket_count = (((max - low_start) / step).ceil() as usize).max(1);
 
@@ -1894,7 +1899,8 @@ impl State {
         let destination = Camera::framing(aspect, bbox);
         let radius = bbox.radius();
         let dist = (destination.position() - destination.target()).length();
-        let zfar = (dist + radius * 2.0).max(10_000.0) * 1.1;
+        let zfar = (((f64::from(dist) + f64::from(radius) * 2.0).max(10_000.0)) * 1.1)
+            .min(f64::from(f32::MAX)) as f32;
         let znear = (dist * 1e-4).clamp(1e-3, 0.1);
         self.camera.set_clip_planes(znear, zfar);
         self.start_camera_transition(destination.position(), destination.target());
@@ -4020,5 +4026,11 @@ mod tests {
         backfill_property_keys(&mut items);
 
         assert_eq!(items, after_first);
+    }
+
+    #[test]
+    fn numeric_buckets_for_returns_none_when_range_overflows_f64() {
+        let values = BTreeMap::from([("-1e308".to_owned(), 1), ("1e308".to_owned(), 1)]);
+        assert!(numeric_buckets_for(&values, 5).is_none());
     }
 }

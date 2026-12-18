@@ -15,6 +15,7 @@ use crate::error::ItemMapError;
 /// A world-space position. Not grid-snapped like a voxel coordinate —
 /// items can sit anywhere.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawPosition")]
 pub struct Position {
     /// East (+) / West (-).
     pub x: f32,
@@ -22,6 +23,19 @@ pub struct Position {
     pub y: f32,
     /// North (+) / South (-).
     pub z: f32,
+}
+
+#[derive(Deserialize)]
+struct RawPosition {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl From<RawPosition> for Position {
+    fn from(raw: RawPosition) -> Self {
+        Self::new(raw.x, raw.y, raw.z)
+    }
 }
 
 impl Position {
@@ -1069,6 +1083,28 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert!(loaded.get(&ItemId::from("a")).unwrap().links().is_empty());
+    }
+
+    #[test]
+    fn load_from_file_replaces_coordinates_that_overflow_f32() {
+        // Valid JSON numbers, but past f32's range — serde's plain f32
+        // deserializer turns them into +/-infinity, which `Position::new`
+        // exists to keep out of the renderer.
+        let path =
+            std::env::temp_dir().join(format!("dcv_test_overflow_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"[{"id":"a","name":"Alpha","tag":"Rust","position":{"x":1e39,"y":-1e39,"z":2.5}}]"#,
+        )
+        .unwrap();
+
+        let loaded = ItemMap::load_from_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let position = loaded.get(&ItemId::from("a")).unwrap().position();
+        assert_eq!(position, Position::new(0.0, 0.0, 2.5));
+        let bounds = loaded.bounding_box().unwrap();
+        assert!(bounds.center().iter().all(|v| v.is_finite()));
     }
 
     #[test]
