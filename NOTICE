@@ -7,3 +7,6 @@ This product includes software developed by ajkw7
 Portions of the camera, window event loop, and GPU render-pass setup were
 adapted from net-toolkit (https://github.com/ajkw7/net-toolkit), also
 developed by ajkw7.
+
+The web build includes Fira Sans, licensed under the SIL Open Font License 1.1
+(https://github.com/mozilla/Fira).

@@ -4,9 +4,10 @@
 //! per-tag color used for both the legend and the rendered cubes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -87,6 +88,16 @@ impl BoundingBox {
         let dy = self.max.y as f64 - self.min.y as f64;
         let dz = self.max.z as f64 - self.min.z as f64;
         ((dx.hypot(dy).hypot(dz) / 2.0).min(f32::MAX as f64)) as f32
+    }
+
+    /// How far the box's farthest corner is from the origin. The same as
+    /// [`BoundingBox::radius`] for a box centered on it.
+    pub(crate) fn reach(self) -> f32 {
+        let farthest = |min: f32, max: f32| f64::from(min.abs().max(max.abs()));
+        let dx = farthest(self.min.x, self.max.x);
+        let dy = farthest(self.min.y, self.max.y);
+        let dz = farthest(self.min.z, self.max.z);
+        dx.hypot(dy).hypot(dz).min(f64::from(f32::MAX)) as f32
     }
 }
 
@@ -321,7 +332,7 @@ pub fn vertical_of(position: Position) -> Vertical {
 /// axis (horizontal quadrant, vertical half) is filtered independently:
 /// an item is visible only if both its quadrant and its vertical half
 /// are enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionFilter {
     /// Show items in the North-East quadrant.
     pub north_east: bool,
@@ -454,10 +465,17 @@ pub fn bounding_box_of(positions: impl IntoIterator<Item = Position>) -> Option<
 
 /// Sanity caps on input, checked before it's parsed — this file may be
 /// hand-edited (JSON or CSV alike), so a corrupted or runaway-large file
-/// can't force unbounded allocation.
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ITEMS: usize = 100_000;
+/// can't force unbounded allocation. Checked on writing too, so that
+/// nothing is saved that couldn't be opened again.
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ITEMS: usize = 100_000;
 const CSV_PROPERTY_PREFIX: &str = "__dcv_property__:";
+/// Replaces the `links` column when an id wouldn't survive in it (see
+/// [`links_need_escaping`]). Files using plain `links` never escaped
+/// anything, so escapes there would be ambiguous. This name can't clash
+/// with a property either: [`csv_property_header`] only prefixes keys that
+/// are fixed column names or already start with the prefix.
+const CSV_ESCAPED_LINKS_COLUMN: &str = "__dcv_property__:escaped_links";
 
 fn is_csv_fixed_column(name: &str) -> bool {
     matches!(name, "id" | "name" | "tag" | "x" | "y" | "z" | "links")
@@ -475,7 +493,9 @@ fn csv_property_header(key: &str) -> String {
 
 /// Decodes a property column header, or returns `None` for a fixed field.
 fn csv_property_key(header: &str) -> Option<String> {
-    if let Some(key) = header.strip_prefix(CSV_PROPERTY_PREFIX) {
+    if header == CSV_ESCAPED_LINKS_COLUMN {
+        None
+    } else if let Some(key) = header.strip_prefix(CSV_PROPERTY_PREFIX) {
         Some(key.to_owned())
     } else if is_csv_fixed_column(header) {
         None
@@ -484,9 +504,329 @@ fn csv_property_key(header: &str) -> Option<String> {
     }
 }
 
+/// The columns that stand for the same field or property as another one,
+/// and how many there are of each.
+fn repeated_columns(headers: &csv::StringRecord) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<(bool, String), usize> = BTreeMap::new();
+    for header in headers {
+        let property = csv_property_key(header);
+        let column = (property.is_some(), property.unwrap_or(header.to_owned()));
+        *counts.entry(column).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|((_, name), count)| (name, count))
+        .collect()
+}
+
+/// Whether the plain `links` column, which is split on `;` and trimmed,
+/// would load any of `links` differently.
+fn links_need_escaping(links: &[ItemId]) -> bool {
+    links
+        .iter()
+        .map(ItemId::as_str)
+        .any(|link| link.contains(';') || link.trim() != link)
+}
+
+/// Joins ids with `;`, writing `;` and `\` inside an id as `\;` and `\\`.
+fn escape_links(links: &[ItemId]) -> String {
+    links
+        .iter()
+        .map(|link| link.as_str().replace('\\', r"\\").replace(';', r"\;"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Reverses [`escape_links`]. Blank ids are dropped, and a `\` before
+/// anything else stands for itself.
+fn unescape_links(cell: &str) -> Vec<ItemId> {
+    let mut links = vec![String::new()];
+    let mut chars = cell.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut literal = c;
+        if c == ';' {
+            links.push(String::new());
+            continue;
+        } else if c == '\\'
+            && let Some(escaped) = chars.next_if(|next| matches!(next, ';' | '\\'))
+        {
+            literal = escaped;
+        }
+        if let Some(link) = links.last_mut() {
+            link.push(literal);
+        }
+    }
+    links.retain(|link| !link.is_empty());
+    links.into_iter().map(ItemId).collect()
+}
+
+/// What a loader had to change or drop to make sense of a file. While
+/// this isn't empty, the loaded map holds less than the file does, so
+/// saving over that file would lose data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    issues: Vec<String>,
+}
+
+impl LoadReport {
+    /// Whether the file loaded with nothing changed or dropped.
+    pub fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// One line per problem in an item, in file order, then one per kind of
+    /// loss that can affect many items at once.
+    pub fn issues(&self) -> &[String] {
+        &self.issues
+    }
+
+    /// The first few problems and a count of the rest, one per line.
+    pub fn summary(&self) -> String {
+        const SHOWN: usize = 5;
+        let mut lines: Vec<String> = self.issues.iter().take(SHOWN).cloned().collect();
+        if self.issues.len() > SHOWN {
+            lines.push(format!("... and {} more", self.issues.len() - SHOWN));
+        }
+        lines.join("\n")
+    }
+
+    /// Notes each axis whose value [`Position::new`] would replace, and
+    /// returns the position along with whether an `f32` can't hold one of
+    /// its coordinates as written.
+    fn check_axes(&mut self, place: &str, id: &str, axes: [f64; 3]) -> (Position, bool) {
+        let mut rounded = false;
+        for (axis, value) in ["x", "y", "z"].into_iter().zip(axes) {
+            if (value as f32).is_finite() {
+                rounded |= is_rounded(value);
+            } else {
+                self.issues.push(format!(
+                    "{place}: item \"{id}\" has an unusable {axis} coordinate, loaded as 0"
+                ));
+            }
+        }
+        let [x, y, z] = axes.map(|value| value as f32);
+        (Position::new(x, y, z), rounded)
+    }
+
+    /// Notes one kind of loss found in several items, if it was.
+    fn push_tally(&mut self, loss: &str, tally: Tally) {
+        let Tally { count, first } = tally;
+        if count > 0 {
+            let items = if count == 1 { "item" } else { "items" };
+            self.issues
+                .push(format!("{loss} ({count} {items}, first in {first})"));
+        }
+    }
+
+    /// Notes each field in `entries`, the items of a JSON file, that no
+    /// item has a place for: once per name, however many items use it.
+    fn check_fields(&mut self, entries: &[serde_json::Value]) {
+        let mut unknown: BTreeMap<String, Tally> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let keys = |value: Option<&serde_json::Value>| -> Vec<String> {
+                value
+                    .and_then(serde_json::Value::as_object)
+                    .map(|fields| fields.keys().cloned().collect())
+                    .unwrap_or_default()
+            };
+            let item_fields = keys(Some(entry)).into_iter().filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "id" | "name" | "tag" | "position" | "properties" | "links"
+                )
+            });
+            let position_fields = keys(entry.get("position"))
+                .into_iter()
+                .filter(|key| !matches!(key.as_str(), "x" | "y" | "z"))
+                .map(|key| format!("position.{key}"));
+            for field in item_fields.chain(position_fields) {
+                let place = format!("entry {}", index + 1);
+                unknown.entry(field).or_default().add(&place);
+            }
+        }
+        for (field, tally) in unknown {
+            let loss = format!("field \"{field}\" is not supported and will be lost on save");
+            self.push_tally(&loss, tally);
+        }
+    }
+
+    /// Adds `item` to `map`, noting it if that replaces an earlier one.
+    fn push_item(&mut self, map: &mut ItemMap, place: &str, item: Item) {
+        if map.get(item.id()).is_some() {
+            self.issues.push(format!(
+                "{place}: id \"{}\" is used more than once, only the last item was kept",
+                item.id().as_str()
+            ));
+        }
+        map.push(item);
+    }
+}
+
+/// How many items a kind of loss affects, and where the first of them is.
+#[derive(Default)]
+struct Tally {
+    count: usize,
+    first: String,
+}
+
+impl Tally {
+    fn add(&mut self, place: &str) {
+        if self.count == 0 {
+            self.first = place.to_owned();
+        }
+        self.count += 1;
+    }
+}
+
+const ROUNDED_COORDINATES: &str = "coordinates have more digits than can be kept, and are rounded";
+
+/// Whether saving the finite `value` as an `f32` would write another number.
+/// Trailing noise of the `f64` it was computed with doesn't count.
+fn is_rounded(value: f64) -> bool {
+    let kept = value as f32;
+    let differs = |text: String| {
+        text.parse()
+            .is_ok_and(|kept: f64| (kept - value).abs() > value.abs() * 1e-12)
+    };
+    // The CSV and the JSON writer can pick a different last digit when two
+    // are equally close.
+    differs(kept.to_string()) && serde_json::to_string(&kept).is_ok_and(differs)
+}
+
+/// A position as written in a JSON file, before it's rounded to `f32`.
+#[derive(Deserialize)]
+struct RawCoordinates {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// An item's properties as written in a JSON file, where a key can be
+/// repeated. As usual for JSON, the last value counts.
+#[derive(Default)]
+struct RawProperties {
+    values: BTreeMap<String, String>,
+    repeated: BTreeSet<String>,
+}
+
+impl<'de> Deserialize<'de> for RawProperties {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PropertiesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PropertiesVisitor {
+            type Value = RawProperties;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of property values")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<RawProperties, A::Error> {
+                let mut properties = RawProperties::default();
+                while let Some((key, value)) = entries.next_entry::<String, String>()? {
+                    if properties.values.insert(key.clone(), value).is_some() {
+                        properties.repeated.insert(key);
+                    }
+                }
+                Ok(properties)
+            }
+        }
+
+        deserializer.deserialize_map(PropertiesVisitor)
+    }
+}
+
+/// [`Item`] as it appears in a JSON file, before [`Position::new`] has
+/// hidden any unusable coordinate.
+#[derive(Deserialize)]
+struct RawItem {
+    id: ItemId,
+    name: String,
+    tag: String,
+    position: RawCoordinates,
+    #[serde(default)]
+    properties: RawProperties,
+    #[serde(default)]
+    links: Vec<ItemId>,
+}
+
+/// This process's id, or 0 in a browser, where asking for one panics.
+fn process_id() -> u32 {
+    if cfg!(target_arch = "wasm32") {
+        0
+    } else {
+        std::process::id()
+    }
+}
+
+/// Writes `path` through a temporary file in the same directory that is
+/// renamed into place once complete, so a crash or error part-way leaves
+/// the previous contents intact.
+pub(crate) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), ItemMapError>,
+) -> Result<(), ItemMapError> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    // Follow a symlink to the real file, rather than replacing the link.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let permissions = match std::fs::metadata(&target) {
+        Ok(metadata) if metadata.permissions().readonly() => {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        }
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(_) => None,
+    };
+
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(target.file_name().unwrap_or_default());
+    temp_name.push(format!(
+        ".{}-{}.tmp",
+        process_id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp: PathBuf = target.with_file_name(temp_name);
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        // `BufWriter::drop` flushes but silently discards any error;
+        // flush explicitly so a real write failure surfaces.
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&temp, permissions)?;
+        }
+        std::fs::rename(&temp, &target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Writes an item map file's `contents`, unless they are too large to be
+/// loaded again.
+fn write_file(path: &Path, contents: &[u8]) -> Result<(), ItemMapError> {
+    let len = contents.len() as u64;
+    if len > MAX_FILE_BYTES {
+        return Err(ItemMapError::TooLarge(len));
+    }
+    write_atomically(path, |writer| Ok(writer.write_all(contents)?))
+}
+
 /// A sparse collection of items, keyed by [`ItemId`]: pushing a second
 /// item under an already-used id overwrites the first.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemMap {
     items: HashMap<ItemId, Item>,
 }
@@ -530,21 +870,45 @@ impl ItemMap {
         bounding_box_of(self.items.values().map(Item::position))
     }
 
-    /// Writes this map to `path` as pretty-printed JSON.
-    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ItemMapError> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, self).map_err(ItemMapError::Encode)?;
-        // `BufWriter::drop` flushes but silently discards any error;
-        // flush explicitly so a real write failure surfaces.
-        writer.flush()?;
+    /// Refuses more items than a file may hold.
+    fn check_item_count(&self) -> Result<(), ItemMapError> {
+        if self.len() > MAX_ITEMS {
+            return Err(ItemMapError::TooManyItems(self.len()));
+        }
         Ok(())
+    }
+
+    /// Writes this map to `path` as pretty-printed JSON. An existing file
+    /// is only replaced once the new contents are completely written. Fails
+    /// without writing anything if the file would be too large to load. The
+    /// indentation is left out if that is what makes it too large.
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ItemMapError> {
+        self.check_item_count()?;
+        let mut json = serde_json::to_vec_pretty(self).map_err(ItemMapError::Encode)?;
+        if json.len() as u64 > MAX_FILE_BYTES {
+            json = serde_json::to_vec(self).map_err(ItemMapError::Encode)?;
+        }
+        write_file(path.as_ref(), &json)
     }
 
     /// Reads a map previously written by [`ItemMap::save_to_file`] (or
     /// any JSON array of items in the same shape). Duplicate ids collapse
     /// to their last entry, same as calling [`ItemMap::push`] repeatedly.
+    /// Anything changed or dropped is only logged; use
+    /// [`ItemMap::load_from_file_with_report`] to handle it.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ItemMapError> {
+        let (map, report) = Self::load_from_file_with_report(path)?;
+        for issue in report.issues() {
+            log::warn!("{issue}");
+        }
+        Ok(map)
+    }
+
+    /// [`ItemMap::load_from_file`], also returning what couldn't be
+    /// loaded as written.
+    pub fn load_from_file_with_report(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, LoadReport), ItemMapError> {
         let path = path.as_ref();
 
         let len = std::fs::metadata(path)?.len();
@@ -552,15 +916,61 @@ impl ItemMap {
             return Err(ItemMapError::TooLarge(len));
         }
 
-        let file = File::open(path)?;
-        let map: Self =
-            serde_json::from_reader(BufReader::new(file)).map_err(ItemMapError::Decode)?;
+        let json = std::fs::read(path)?;
+        Self::load_from_json_bytes_with_report(&json)
+    }
 
-        if map.len() > MAX_ITEMS {
-            return Err(ItemMapError::TooManyItems(map.len()));
+    /// Parses a JSON item map from raw bytes (used by both file loading
+    /// and the browser build's bundled dataset). A byte-order mark, which
+    /// some Windows programs write, is skipped.
+    pub fn load_from_json_bytes_with_report(
+        json: &[u8],
+    ) -> Result<(Self, LoadReport), ItemMapError> {
+        let json = json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json);
+        let raw_items: Vec<RawItem> = serde_json::from_slice(json).map_err(ItemMapError::Decode)?;
+
+        let mut map = Self::new();
+        let mut report = LoadReport::default();
+        let mut rounded = Tally::default();
+        let mut repeated: BTreeMap<String, Tally> = BTreeMap::new();
+        for (index, raw) in raw_items.into_iter().enumerate() {
+            let place = format!("entry {}", index + 1);
+            if raw.id.as_str().is_empty() {
+                report.issues.push(format!("{place}: the id is blank"));
+            }
+            let RawCoordinates { x, y, z } = raw.position;
+            let (position, is_rounded) = report.check_axes(&place, raw.id.as_str(), [x, y, z]);
+            if is_rounded {
+                rounded.add(&place);
+            }
+            for key in raw.properties.repeated {
+                repeated.entry(key).or_default().add(&place);
+            }
+            let item = Item {
+                id: raw.id,
+                name: raw.name,
+                tag: raw.tag,
+                position,
+                properties: raw.properties.values,
+                links: raw.links,
+            };
+            report.push_item(&mut map, &place, item);
         }
 
-        Ok(map)
+        map.check_item_count()?;
+        report.push_tally(ROUNDED_COORDINATES, rounded);
+        for (key, tally) in repeated {
+            let loss =
+                format!("property \"{key}\" is repeated in one item, only its last value was kept");
+            report.push_tally(&loss, tally);
+        }
+
+        // `RawItem` skips fields it doesn't know, so look for them separately.
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_slice(json).map_err(ItemMapError::Decode)?;
+        report.check_fields(&entries);
+
+        Ok((map, report))
     }
 
     /// Writes this map to `path` as CSV: fixed `id,name,tag,x,y,z,
@@ -571,10 +981,13 @@ impl ItemMap {
     /// materialized as columns instead of per-item defaults, so a
     /// property nobody sets at all doesn't get an all-empty column.
     /// `links` is a `;`-separated list of target ids, since a plain CSV
-    /// cell can't hold a nested list. An alternative to
+    /// cell can't hold a nested list; if any id contains a `;` itself, an
+    /// escaped column takes its place. An alternative to
     /// [`ItemMap::save_to_file`]'s JSON for pulling a map into (or out
-    /// of) a spreadsheet.
+    /// of) a spreadsheet. Like that, fails without writing anything if the
+    /// file would be too large to load.
     pub fn save_to_csv_file(&self, path: impl AsRef<Path>) -> Result<(), ItemMapError> {
+        self.check_item_count()?;
         // Sorted, not the `HashMap`'s own arbitrary order — a human
         // opening the file (or diffing two exports) shouldn't see rows
         // shuffled for no reason every time.
@@ -586,26 +999,30 @@ impl ItemMap {
             property_keys.extend(item.properties().keys().map(String::as_str));
         }
 
-        let file = File::create(path)?;
-        let mut writer = csv::Writer::from_writer(BufWriter::new(file));
-
-        let mut header: Vec<String> = ["id", "name", "tag", "x", "y", "z", "links"]
+        let escape = items.iter().any(|item| links_need_escaping(item.links()));
+        let links_column = if escape {
+            CSV_ESCAPED_LINKS_COLUMN
+        } else {
+            "links"
+        };
+        let mut header: Vec<String> = ["id", "name", "tag", "x", "y", "z", links_column]
             .into_iter()
             .map(str::to_owned)
             .collect();
         header.extend(property_keys.iter().map(|key| csv_property_header(key)));
-        writer
-            .write_record(&header)
-            .map_err(ItemMapError::EncodeCsv)?;
+        let mut records = vec![header];
 
         for item in &items {
             let position = item.position();
-            let links = item
-                .links()
-                .iter()
-                .map(ItemId::as_str)
-                .collect::<Vec<_>>()
-                .join(";");
+            let links = if escape {
+                escape_links(item.links())
+            } else {
+                item.links()
+                    .iter()
+                    .map(ItemId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
             let mut record = vec![
                 item.id().as_str().to_owned(),
                 item.name().to_owned(),
@@ -618,16 +1035,17 @@ impl ItemMap {
             for key in &property_keys {
                 record.push(item.properties().get(*key).cloned().unwrap_or_default());
             }
-            writer
-                .write_record(&record)
-                .map_err(ItemMapError::EncodeCsv)?;
+            records.push(record);
         }
 
-        // `Writer::drop` flushes but silently discards any error; flush
-        // explicitly so a real write failure surfaces, same reason
-        // `save_to_file` does for its own `BufWriter`.
-        writer.flush()?;
-        Ok(())
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        for record in &records {
+            writer
+                .write_record(record)
+                .map_err(ItemMapError::EncodeCsv)?;
+        }
+        let csv = writer.into_inner().map_err(|err| err.into_error())?;
+        write_file(path.as_ref(), &csv)
     }
 
     /// Reads a map previously written by [`ItemMap::save_to_csv_file`]
@@ -641,8 +1059,22 @@ impl ItemMap {
     /// the whole file — CSV is, if anything, even more likely to be
     /// hand-edited than `data/items.json` (see [`Item::links`]'s doc
     /// comment on that file's own tolerance), and one bad row shouldn't
-    /// sink an otherwise-usable import.
+    /// sink an otherwise-usable import. Anything changed or dropped is only
+    /// logged; use [`ItemMap::load_from_csv_file_with_report`] to handle it.
     pub fn load_from_csv_file(path: impl AsRef<Path>) -> Result<Self, ItemMapError> {
+        let (map, report) = Self::load_from_csv_file_with_report(path)?;
+        for issue in report.issues() {
+            log::warn!("{issue}");
+        }
+        Ok(map)
+    }
+
+    /// [`ItemMap::load_from_csv_file`], also returning what couldn't be
+    /// loaded as written: coordinates that aren't numbers or have too many
+    /// digits, blank ids and names, and ids and columns used more than once.
+    pub fn load_from_csv_file_with_report(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, LoadReport), ItemMapError> {
         let path = path.as_ref();
 
         let len = std::fs::metadata(path)?.len();
@@ -663,36 +1095,49 @@ impl ItemMap {
         let y_col = column("y");
         let z_col = column("z");
         let links_col = column("links");
+        let escaped_links_col = column(CSV_ESCAPED_LINKS_COLUMN);
         let property_cols: Vec<(usize, String)> = headers
             .iter()
             .enumerate()
             .filter_map(|(index, name)| csv_property_key(name).map(|key| (index, key)))
             .collect();
 
-        let parse_axis = |column: Option<usize>, record: &csv::StringRecord| -> f32 {
+        // A blank or missing cell is a legitimate default; anything else
+        // that isn't a number comes back as NaN, for the report.
+        let parse_axis = |column: Option<usize>, record: &csv::StringRecord| -> f64 {
             column
                 .and_then(|index| record.get(index))
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0.0)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map_or(0.0, |value| value.parse().unwrap_or(f64::NAN))
         };
 
         let mut map = ItemMap::new();
+        let mut report = LoadReport::default();
+        let mut rounded = Tally::default();
+        let mut unnamed = Tally::default();
         for result in reader.records() {
             let record = result.map_err(ItemMapError::DecodeCsv)?;
+            let line = record.position().map_or(0, |position| position.line());
+            let place = format!("line {line}");
 
             let Some(id) = record.get(id_col).filter(|id| !id.is_empty()) else {
+                report
+                    .issues
+                    .push(format!("{place}: the id is blank, row skipped"));
                 continue;
             };
-            let name = name_col
-                .and_then(|c| record.get(c))
-                .filter(|value| !value.is_empty())
-                .unwrap_or(id);
+            let mut name = name_col.and_then(|c| record.get(c)).unwrap_or(id);
+            if name.is_empty() {
+                unnamed.add(&place);
+                name = id;
+            }
             let tag = tag_col.and_then(|c| record.get(c)).unwrap_or_default();
-            let position = Position::new(
-                parse_axis(x_col, &record),
-                parse_axis(y_col, &record),
-                parse_axis(z_col, &record),
-            );
+            let [x, y, z] = [x_col, y_col, z_col].map(|column| parse_axis(column, &record));
+            let (position, is_rounded) = report.check_axes(&place, id, [x, y, z]);
+            if is_rounded {
+                rounded.add(&place);
+            }
 
             let mut item = Item::new(id, name, tag, position);
 
@@ -704,6 +1149,9 @@ impl ItemMap {
                     }
                 }
             }
+            if let Some(links) = escaped_links_col.and_then(|c| record.get(c)) {
+                item.links_mut().extend(unescape_links(links));
+            }
 
             for (index, key) in &property_cols {
                 if let Some(value) = record.get(*index)
@@ -713,14 +1161,19 @@ impl ItemMap {
                 }
             }
 
-            map.push(item);
+            report.push_item(&mut map, &place, item);
         }
 
-        if map.len() > MAX_ITEMS {
-            return Err(ItemMapError::TooManyItems(map.len()));
+        map.check_item_count()?;
+        report.push_tally(ROUNDED_COORDINATES, rounded);
+        report.push_tally("the name is blank, and replaced by the id", unnamed);
+        for (column, count) in repeated_columns(&headers) {
+            report.issues.push(format!(
+                "column \"{column}\" is there {count} times, only one value per item was kept"
+            ));
         }
 
-        Ok(map)
+        Ok((map, report))
     }
 }
 
@@ -767,7 +1220,7 @@ pub fn tag_color(tag: &str) -> [f32; 3] {
     hsv_to_rgb(hue, 0.62, 0.95)
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
 
@@ -1018,6 +1471,166 @@ mod tests {
         assert!(loaded.get(&ItemId::from("b")).is_some());
     }
 
+    /// A fresh directory for one test's files.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dcv_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn csv_load_reports_bad_coordinates_blank_ids_and_duplicate_ids() {
+        let dir = temp_dir("csv_report");
+        let path = dir.join("items.csv");
+        std::fs::write(
+            &path,
+            "id,x,y,z\na,oops,2,\n,1,1,1\nb, 1.5 ,inf,0\na,1,2,3\n",
+        )
+        .unwrap();
+
+        let (map, report) = ItemMap::load_from_csv_file_with_report(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&ItemId::from("b")).unwrap().position().x, 1.5);
+        let issues = report.issues();
+        assert_eq!(issues.len(), 4, "{issues:?}");
+        assert!(issues[0].contains("line 2") && issues[0].contains("x coordinate"));
+        assert!(issues[1].contains("line 3") && issues[1].contains("blank"));
+        assert!(issues[2].contains("line 4") && issues[2].contains("y coordinate"));
+        assert!(issues[3].contains("line 5") && issues[3].contains("more than once"));
+    }
+
+    #[test]
+    fn json_load_reports_bad_coordinates_blank_ids_and_duplicate_ids() {
+        let dir = temp_dir("json_report");
+        let path = dir.join("items.json");
+        let item = |id: &str, x: &str| {
+            format!(r#"{{"id":"{id}","name":"n","tag":"t","position":{{"x":{x},"y":0,"z":0}}}}"#)
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "[{},{},{}]",
+                item("a", "1e39"),
+                item("", "1"),
+                item("a", "2")
+            ),
+        )
+        .unwrap();
+
+        let (map, report) = ItemMap::load_from_file_with_report(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(map.len(), 2);
+        assert_eq!(report.issues().len(), 3, "{:?}", report.issues());
+    }
+
+    #[test]
+    fn csv_round_trips_link_ids_containing_the_separator() {
+        let dir = temp_dir("csv_links");
+        let path = dir.join("items.csv");
+        let ids = ["x;y", r"back\slash", r"both\;", ";", " padded ", "plain"];
+        let mut map = ItemMap::new();
+        let mut a = Item::new("a", "A", "Rust", Position::new(0.0, 0.0, 0.0))
+            .with_property("escaped_links", "p")
+            .with_property("links", "q")
+            .with_property(CSV_ESCAPED_LINKS_COLUMN, "r");
+        a.links_mut().extend(ids.map(ItemId::from));
+        map.push(a);
+        map.push(Item::new("b", "B", "Go", Position::new(0.0, 0.0, 0.0)));
+
+        map.save_to_csv_file(&path).unwrap();
+        let loaded = ItemMap::load_from_csv_file_with_report(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(loaded, (map, LoadReport::default()));
+    }
+
+    #[test]
+    fn a_plain_links_column_is_never_unescaped() {
+        let dir = temp_dir("csv_plain_links");
+        let path = dir.join("items.csv");
+        // As written before escaping existed, for `back\slash` and `end\`.
+        std::fs::write(&path, "id,links\na,back\\slash;end\\;b\n").unwrap();
+
+        let map = ItemMap::load_from_csv_file(&path).unwrap();
+        let links = [r"back\slash", r"end\", "b"].map(ItemId::from);
+        assert_eq!(map.get(&ItemId::from("a")).unwrap().links(), &links);
+
+        // Nothing here needs escaping, so the column stays as it was.
+        map.save_to_csv_file(&path).unwrap();
+        let csv = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            csv,
+            "id,name,tag,x,y,z,links\na,a,,0,0,0,back\\slash;end\\;b\n"
+        );
+    }
+
+    #[test]
+    fn json_load_reports_unknown_fields_once_each_and_still_loads() {
+        let dir = temp_dir("json_unknown");
+        let path = dir.join("items.json");
+        std::fs::write(
+            &path,
+            r#"[
+                {"id":"a","name":"A","tag":"t","position":{"x":1,"y":2,"z":3}},
+                {"id":"b","name":"B","tag":"t","position":{"x":0,"y":0,"z":0,"w":9},
+                 "color":"red","properties":{"anything":"goes"}},
+                {"id":"c","name":"C","tag":"t","position":[4,5,6],"color":null}
+            ]"#,
+        )
+        .unwrap();
+
+        let (map, report) = ItemMap::load_from_file_with_report(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(map.len(), 3);
+        let c = map.get(&ItemId::from("c")).unwrap();
+        assert_eq!(c.position(), Position::new(4.0, 5.0, 6.0));
+        let issues = report.issues();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues[0].contains("\"color\"") && issues[0].contains("2 items, first in entry 2"));
+        assert!(issues[1].contains("\"position.w\"") && issues[1].contains("1 item,"));
+    }
+
+    #[test]
+    fn a_clean_file_loads_with_an_empty_report() {
+        let dir = temp_dir("clean_report");
+        let mut map = ItemMap::new();
+        map.push(Item::new("a", "A", "Rust", Position::new(1.0, 2.0, 3.0)));
+        map.save_to_csv_file(dir.join("items.csv")).unwrap();
+        map.save_to_file(dir.join("items.json")).unwrap();
+
+        let csv = ItemMap::load_from_csv_file_with_report(dir.join("items.csv")).unwrap();
+        let json = ItemMap::load_from_file_with_report(dir.join("items.json")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(csv, (map.clone(), LoadReport::default()));
+        assert_eq!(json, (map, LoadReport::default()));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_original_file_and_no_temp_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("items.json");
+        std::fs::write(&path, "original").unwrap();
+
+        let result = write_atomically(&path, |writer| {
+            writer.write_all(b"half a fi")?;
+            Err(std::io::Error::other("disk full").into())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        ItemMap::new().save_to_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn load_from_csv_file_rejects_a_file_with_no_id_column() {
         let path =
@@ -1157,5 +1770,162 @@ mod tests {
         let pos_b = json.find("\"id\":\"b\"").unwrap();
         let pos_c = json.find("\"id\":\"c\"").unwrap();
         assert!(pos_a < pos_b && pos_b < pos_c);
+    }
+
+    /// A path for one test's file, which the test removes again.
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("dcv_{}_{name}", std::process::id()))
+    }
+
+    fn load_csv(name: &str, contents: &str) -> (ItemMap, LoadReport) {
+        let path = temp_file(name);
+        std::fs::write(&path, contents).unwrap();
+        let loaded = ItemMap::load_from_csv_file_with_report(&path);
+        std::fs::remove_file(&path).ok();
+        loaded.unwrap()
+    }
+
+    #[test]
+    fn reach_is_measured_from_the_origin() {
+        let bbox = |min: f32, max: f32| BoundingBox {
+            min: Position::new(min, 0.0, 0.0),
+            max: Position::new(max, 0.0, 0.0),
+        };
+        assert_eq!(bbox(-5.0, 5.0).reach(), bbox(-5.0, 5.0).radius());
+        assert_eq!(bbox(100.0, 109.0).reach(), 109.0);
+        assert_eq!(bbox(-109.0, -100.0).reach(), 109.0);
+        assert!(bbox(-f32::MAX, f32::MAX).reach().is_finite());
+    }
+
+    #[test]
+    fn a_map_that_could_not_be_opened_again_is_not_saved() {
+        let item = |n: usize| Item::new(n.to_string(), "", "", Position::new(0.0, 0.0, 0.0));
+        let many: ItemMap = (0..=MAX_ITEMS).map(item).collect();
+        let long = "x".repeat(MAX_FILE_BYTES as usize);
+        let large: ItemMap = [item(0).with_property("p", long)].into_iter().collect();
+
+        for name in ["limit.json", "limit.csv"] {
+            let path = temp_file(name);
+            std::fs::write(&path, "previous").unwrap();
+            let save = |map: &ItemMap| match name {
+                "limit.csv" => map.save_to_csv_file(&path),
+                _ => map.save_to_file(&path),
+            };
+            let error = save(&many).unwrap_err();
+            assert!(matches!(error, ItemMapError::TooManyItems(100_001)));
+            assert!(error.to_string().contains("the limit is 100000"));
+            assert!(matches!(save(&large), Err(ItemMapError::TooLarge(_))));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn json_is_only_indented_while_that_fits() {
+        // Much larger when indented: every link gets a line of its own.
+        let mut item = Item::new("a", "", "", Position::new(0.0, 0.0, 0.0));
+        *item.links_mut() = vec![ItemId::from("b"); 3_500_000];
+        let map: ItemMap = [item].into_iter().collect();
+        assert!(serde_json::to_vec_pretty(&map).unwrap().len() as u64 > MAX_FILE_BYTES);
+
+        let path = temp_file("compact.json");
+        map.save_to_file(&path).unwrap();
+        let loaded = ItemMap::load_from_file(&path);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(loaded.unwrap(), map);
+    }
+
+    #[test]
+    fn json_with_a_byte_order_mark_loads() {
+        let json = b"\xef\xbb\xbf[{\"id\":\"a\",\"name\":\"A\",\"tag\":\"\",\"position\":{\"x\":1,\"y\":0,\"z\":0}}]";
+        let (map, report) = ItemMap::load_from_json_bytes_with_report(json).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(report.is_empty());
+    }
+
+    #[test]
+    fn json_losses_are_reported_by_kind() {
+        let json = br#"[
+            {"id":"a","name":"","tag":"","position":{"x":0.1,"y":-7.25,"z":1.2000000000000002}},
+            {"id":"b","name":"","tag":"","position":{"x":123456789.0,"y":51.50735091,"z":0},
+             "properties":{"k":"1","k":"2","k":"3","other":"1"}},
+            {"id":"c","name":"","tag":"","position":{"x":1e-60,"y":0,"z":0},
+             "properties":{"k":"1","k":"2"}}
+        ]"#;
+        let (map, report) = ItemMap::load_from_json_bytes_with_report(json).unwrap();
+        assert_eq!(map.get(&ItemId::from("b")).unwrap().properties()["k"], "3");
+        assert_eq!(
+            report.issues(),
+            [
+                format!("{ROUNDED_COORDINATES} (2 items, first in entry 2)"),
+                "property \"k\" is repeated in one item, only its last value was kept \
+                 (2 items, first in entry 2)"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_losses_are_reported_by_kind() {
+        let (map, report) = load_csv(
+            "losses.csv",
+            "id,name,x,x,team,team,__dcv_property__:team\n\
+             a,A,1,2,red,blue,\n\
+             b,,0.123456789012,0,,,green\n",
+        );
+        assert_eq!(map.get(&ItemId::from("b")).unwrap().name(), "b");
+        assert_eq!(
+            report.issues(),
+            [
+                format!("{ROUNDED_COORDINATES} (1 item, first in line 3)"),
+                "the name is blank, and replaced by the id (1 item, first in line 3)".to_owned(),
+                "column \"x\" is there 2 times, only one value per item was kept".to_owned(),
+                "column \"team\" is there 3 times, only one value per item was kept".to_owned(),
+            ]
+        );
+
+        // No name column at all is just a smaller file.
+        let (_, report) = load_csv("no_names.csv", "id,x\na,0.1\n");
+        assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn what_is_saved_loads_without_any_report() {
+        // xorshift, so that a failure is repeatable.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut any_coordinate = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f32::from_bits(seed as u32)
+        };
+        let map: ItemMap = (0..5_000)
+            .map(|n| {
+                let [x, y, z] = [any_coordinate(), any_coordinate(), any_coordinate()];
+                Item::new(n.to_string(), "name", "tag", Position::new(x, y, z))
+            })
+            .collect();
+        let (json, csv) = (temp_file("saved.json"), temp_file("saved.csv"));
+        map.save_to_file(&json).unwrap();
+        map.save_to_csv_file(&csv).unwrap();
+        let from_json = ItemMap::load_from_file_with_report(&json).unwrap();
+        let from_csv = ItemMap::load_from_csv_file_with_report(&csv).unwrap();
+        std::fs::remove_file(&json).ok();
+        std::fs::remove_file(&csv).ok();
+        for (loaded, report) in [from_json, from_csv] {
+            assert!(report.is_empty(), "{report:?}");
+            assert_eq!(loaded, map);
+        }
+    }
+
+    #[test]
+    fn a_file_error_says_the_reason() {
+        let error = ItemMap::load_from_file("no-such-dir/items.json").unwrap_err();
+        let ItemMapError::Io(reason) = &error else {
+            panic!("expected a file error, got {error:?}");
+        };
+        assert!(error.to_string().contains(&reason.to_string()));
+        // Said once, also where a caller prints every cause in turn.
+        assert!(std::error::Error::source(&error).is_none());
     }
 }

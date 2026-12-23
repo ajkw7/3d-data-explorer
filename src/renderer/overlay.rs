@@ -32,6 +32,12 @@ const MINIMAP_CLICK_RADIUS: f32 = 6.0;
 /// Sanity cap on how many name labels get drawn in one frame.
 const MAX_ITEM_LABELS: usize = 500;
 
+#[cfg(not(target_arch = "wasm32"))]
+const LABEL_FONT: Font = Font::DEFAULT;
+/// Named, because browsers have no font behind the generic families and would draw nothing.
+#[cfg(target_arch = "wasm32")]
+const LABEL_FONT: Font = Font::with_name("Fira Sans");
+
 const LABEL_TEXT_SIZE: f32 = 11.5;
 const COMPASS_TEXT_SIZE: f32 = 13.0;
 
@@ -59,7 +65,7 @@ fn text_width(content: &str, size: f32) -> f32 {
         bounds: Size::INFINITE,
         size: Pixels(size),
         line_height: iced::widget::text::LineHeight::default(),
-        font: Font::DEFAULT,
+        font: LABEL_FONT,
         align_x: iced::widget::text::Alignment::Left,
         align_y: alignment::Vertical::Top,
         shaping: iced::widget::text::Shaping::Advanced,
@@ -85,6 +91,7 @@ fn label_text(content: String, position: Point, size: f32, color: Color) -> canv
         align_x: iced::widget::text::Alignment::Left,
         align_y: alignment::Vertical::Center,
         shaping: iced::widget::text::Shaping::Advanced,
+        font: LABEL_FONT,
         ..canvas::Text::default()
     }
 }
@@ -476,6 +483,7 @@ impl canvas::Program<UiMessage> for Minimap<'_> {
                 size: Pixels(9.5),
                 align_x: iced::widget::text::Alignment::Center,
                 align_y: alignment::Vertical::Center,
+                font: LABEL_FONT,
                 ..canvas::Text::default()
             });
         }

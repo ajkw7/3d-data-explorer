@@ -5,7 +5,7 @@
 //! item picking and compass-label placement.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 
 use crate::model::BoundingBox;
 
@@ -164,6 +164,11 @@ pub struct Camera {
 
     zfar: f32,
 
+    /// Half the diagonal of everything there is to see, and the distance of
+    /// its farthest corner from the origin (where the compass is).
+    scene_radius: f32,
+    scene_reach: f32,
+
     uniform: CameraUniform,
 }
 
@@ -176,8 +181,8 @@ impl Camera {
     /// Builds a camera with custom framing/projection parameters.
     /// `znear`/`zfar` are guarded into a valid, non-empty clip range.
     pub fn with_config(aspect: AspectRatio, config: CameraConfig) -> Self {
-        let znear = config.znear.max(1e-3);
-        let zfar = config.zfar.max(znear + 1e-3);
+        let znear = config.znear.max(Self::MIN_CLIP_GAP);
+        let zfar = config.zfar.max(znear + Self::MIN_CLIP_GAP);
 
         let mut camera = Self {
             look_at: LookAt::new(config.initial_position, config.initial_target),
@@ -186,6 +191,8 @@ impl Camera {
             fovy: config.fovy,
             znear,
             zfar,
+            scene_radius: 0.0,
+            scene_reach: 0.0,
             uniform: CameraUniform {
                 view_proj: [[0.0; 4]; 4],
             },
@@ -206,22 +213,47 @@ impl Camera {
         let distance = (f64::from(radius) * 2.5).clamp(1.0, 1e15) as f32;
         let direction = Vec3::new(1.0, 1.0, 1.0).normalize();
 
-        let zfar = (((f64::from(distance) + f64::from(radius) * 2.0)
-            .max(f64::from(Self::MAX_ORBIT_RADIUS)))
-            * 1.1)
-            .min(1e16) as f32;
-        let znear = (distance * 1e-4).clamp(1e-3, 0.1);
+        // The far plane follows the scene (see `Camera::far_plane`). The near
+        // plane stays far closer than anything worth looking at: cubes are
+        // about one unit across, whatever the data's scale.
+        let znear = (distance * 1e-4).clamp(Self::MIN_FRAMING_ZNEAR, 0.1);
 
-        Self::with_config(
+        let mut camera = Self::with_config(
             aspect,
             CameraConfig {
                 initial_position: target + direction * distance,
                 initial_target: target,
                 znear,
-                zfar,
                 ..CameraConfig::default()
             },
-        )
+        );
+        camera.set_scene(Some(bbox));
+        camera
+    }
+
+    /// Tells the camera how large the whole scene is, whatever part of it is
+    /// framed: how far out it may zoom, and how far it has to see.
+    pub(crate) fn set_scene(&mut self, bbox: Option<BoundingBox>) {
+        self.scene_radius = bbox.map_or(0.0, BoundingBox::radius);
+        self.scene_reach = bbox.map_or(0.0, BoundingBox::reach);
+        self.update();
+    }
+
+    /// The near clip plane distance.
+    pub(crate) fn znear(&self) -> f32 {
+        self.znear
+    }
+
+    /// The far clip plane: the configured distance, or as far as needed to
+    /// have the scene and its compass in front of it from where the eye is.
+    fn far_plane(&self) -> f32 {
+        if self.scene_reach <= 0.0 {
+            return self.zfar;
+        }
+        // 1.5 times the reach also covers the corners of the compass.
+        let needed =
+            (self.position().as_dvec3().length() + f64::from(self.scene_reach) * 1.5) * 1.1;
+        self.zfar.max(needed.min(f64::from(f32::MAX) / 4.0) as f32)
     }
 
     fn update(&mut self) {
@@ -241,7 +273,7 @@ impl Camera {
             self.fovy.to_radians(),
             self.aspect.value(),
             self.znear,
-            self.zfar,
+            self.far_plane(),
         );
 
         self.uniform.view_proj = (projection * view).to_cols_array_2d();
@@ -281,8 +313,8 @@ impl Camera {
 
     /// Updates the near/far clip planes (clamped to a valid range).
     pub fn set_clip_planes(&mut self, znear: f32, zfar: f32) {
-        let znear = znear.max(1e-3);
-        let zfar = zfar.max(znear + 1e-3);
+        let znear = znear.max(Self::MIN_CLIP_GAP);
+        let zfar = zfar.max(znear + Self::MIN_CLIP_GAP);
         self.znear = znear;
         self.zfar = zfar;
         self.update();
@@ -303,7 +335,17 @@ impl Camera {
     const MIN_PITCH_DEG: f32 = -89.0;
     const MAX_PITCH_DEG: f32 = 89.0;
     const MIN_ORBIT_RADIUS: f32 = 0.5;
+    /// How far out the camera may zoom, unless the scene needs more.
     const MAX_ORBIT_RADIUS: f32 = 10_000.0;
+    /// The smallest near plane distance, and distance between the planes.
+    const MIN_CLIP_GAP: f32 = 1e-3;
+    /// The nearest near plane [`Camera::framing`] picks.
+    const MIN_FRAMING_ZNEAR: f32 = 1e-2;
+
+    fn max_orbit_radius(&self) -> f32 {
+        // Four times the distance that `Camera::framing` views the scene from.
+        (f64::from(self.scene_radius) * 10.0).clamp(f64::from(Self::MAX_ORBIT_RADIUS), 1e16) as f32
+    }
 
     /// Orbits the camera around its current look-at target, in degrees.
     /// Pitch is clamped short of the poles so it can never flip upside down.
@@ -321,13 +363,19 @@ impl Camera {
     }
 
     /// Moves toward/away from the target by a multiplicative factor
-    /// (`0.9` zooms in 10%), clamped to a sane distance range.
+    /// (`0.9` zooms in 10%), clamped to a sane distance range for the scene.
+    /// A camera already outside that range stays where it is rather than
+    /// moving the opposite way.
     pub fn zoom(&mut self, factor: f32) {
         let target = self.look_at.target();
         let offset = self.look_at.position() - target;
         let radius = offset.length().max(LookAt::MIN_DISTANCE);
 
-        let new_radius = (radius * factor).clamp(Self::MIN_ORBIT_RADIUS, Self::MAX_ORBIT_RADIUS);
+        let new_radius = if factor > 1.0 {
+            (radius * factor).min(self.max_orbit_radius().max(radius))
+        } else {
+            (radius * factor).max(Self::MIN_ORBIT_RADIUS.min(radius))
+        };
         let direction = offset.normalize();
 
         self.set_position(target + direction * new_radius);
@@ -408,27 +456,23 @@ impl Camera {
 
     /// The world-space ray through pixel `(x, y)` of a `viewport_size`
     /// window, as `(origin, direction)` with `direction` normalized —
-    /// for mouse picking. `origin` sits on the near clip plane, not at
-    /// the eye, but that's immaterial for ray-casting against scene
-    /// geometry.
+    /// for mouse picking. `origin` is the eye. Built from the camera's axes
+    /// and field of view, not by unprojecting through the clip planes:
+    /// those differ so much in scale that the result rounds to nothing.
     pub fn screen_ray(&self, x: f32, y: f32, viewport_size: (f32, f32)) -> (Vec3, Vec3) {
-        let view_proj = Mat4::from_cols_array_2d(&self.uniform.view_proj);
-        let inverse = view_proj.inverse();
-
         let ndc_x = (x / viewport_size.0.max(1.0)) * 2.0 - 1.0;
         let ndc_y = 1.0 - (y / viewport_size.1.max(1.0)) * 2.0;
 
-        let unproject = |ndc_z: f32| -> Vec3 {
-            let clip = Vec4::new(ndc_x, ndc_y, ndc_z, 1.0);
-            let world = inverse * clip;
-            world.truncate() / world.w
-        };
+        // The rows of the view matrix are the camera's right, up and
+        // backward axes in world space.
+        let view = self.look_at.view_matrix(self.up);
+        let half_height = (self.fovy.to_radians() * 0.5).tan();
+        let half_width = half_height * self.aspect.value();
+        let direction = view.row(0).truncate() * (ndc_x * half_width)
+            + view.row(1).truncate() * (ndc_y * half_height)
+            - view.row(2).truncate();
 
-        let near = unproject(0.0);
-        let far = unproject(1.0);
-        let direction = (far - near).normalize_or_zero();
-
-        (near, direction)
+        (self.position(), direction.normalize_or_zero())
     }
 }
 
@@ -436,6 +480,7 @@ impl Camera {
 mod tests {
     use super::*;
     use crate::model::Position;
+    use glam::Vec4;
 
     #[test]
     fn camera_projection_uses_the_wgpu_zero_to_one_ndc_convention() {
@@ -714,5 +759,82 @@ mod tests {
         for col in camera.uniform().view_proj {
             assert!(col.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn screen_ray_goes_through_what_is_projected_to_that_pixel_at_every_scale() {
+        for viewport in [(1280.0, 800.0), (300.0, 900.0)] {
+            for (radius, offset) in [
+                (0.1_f32, 0.0_f32),
+                (1.0, 0.0),
+                (5.0, 100.0),
+                (500.0, 0.0),
+                (50_000.0, 1000.0),
+                (1e7, 0.0),
+            ] {
+                let bbox = BoundingBox {
+                    min: Position::new(offset - radius, -radius, offset - radius),
+                    max: Position::new(offset + radius, radius, offset + radius),
+                };
+                let mut camera = Camera::framing(AspectRatio::new(viewport.0, viewport.1), bbox);
+                for step in 0..12 {
+                    camera.orbit(31.0, if step % 2 == 0 { 17.0 } else { -23.0 });
+                    let point = Vec3::splat(offset) + Vec3::new(0.7, -0.4, 0.2) * radius
+                        - Vec3::new(0.0, offset, 0.0);
+                    let (x, y) = camera.project_to_screen(point, viewport).unwrap();
+                    let (origin, direction) = camera.screen_ray(x, y, viewport);
+                    let to_point = point - origin;
+                    assert!((direction.length() - 1.0).abs() < 1e-5);
+                    assert!(direction.dot(to_point) > 0.0);
+                    let miss = to_point.normalize().cross(direction).length();
+                    assert!(miss < 1e-5, "radius {radius} offset {offset}: {miss}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screen_ray_does_not_depend_on_the_clip_planes() {
+        let mut camera = Camera::new(AspectRatio::new(800.0, 600.0));
+        let before = camera.screen_ray(123.0, 456.0, (800.0, 600.0));
+        camera.set_clip_planes(1e-3, 1e12);
+        assert_eq!(camera.screen_ray(123.0, 456.0, (800.0, 600.0)), before);
+    }
+
+    #[test]
+    fn zooming_out_never_moves_the_camera_inwards() {
+        for radius in [1.0_f32, 4_000.0, 20_000.0, 1e9] {
+            let corner = Position::new(radius, radius, radius);
+            let bbox = BoundingBox {
+                min: Position::new(-radius, -radius, -radius),
+                max: corner,
+            };
+            let mut camera = Camera::framing(AspectRatio::new(16.0, 9.0), bbox);
+            let distance = |camera: &Camera| (camera.position() - camera.target()).length();
+            let framed = distance(&camera);
+            for _ in 0..100 {
+                let before = distance(&camera);
+                camera.zoom(1.1);
+                assert!(distance(&camera) >= before * 0.9999, "radius {radius}");
+            }
+            assert!(distance(&camera) > framed * 2.0, "radius {radius}");
+
+            // Everything is still in front of the far plane from out there.
+            let view_proj = Mat4::from_cols_array_2d(&camera.uniform().view_proj);
+            let far = view_proj * (-Vec3::from(corner.as_array())).extend(1.0);
+            assert!(far.z <= far.w, "radius {radius}");
+        }
+
+        // Nor does zooming in ever move it outwards.
+        let mut camera = Camera::with_config(
+            AspectRatio::new(1.0, 1.0),
+            CameraConfig {
+                initial_position: Vec3::new(0.0, 0.0, 0.2),
+                initial_target: Vec3::ZERO,
+                ..CameraConfig::default()
+            },
+        );
+        camera.zoom(0.9);
+        assert!(camera.position().z <= 0.2);
     }
 }

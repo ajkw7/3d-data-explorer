@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use iced::widget::shader::{self, Viewport};
-use iced::{Point, Rectangle, mouse};
+use iced::{Point, Rectangle, mouse, touch};
 use wgpu::util::DeviceExt;
 
 use super::camera::CameraUniform;
@@ -99,7 +99,10 @@ impl shader::Program<Message> for SceneProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<shader::Action<Message>> {
-        if !matches!(event, iced::Event::Mouse(_) | iced::Event::Keyboard(_)) {
+        if !matches!(
+            event,
+            iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+        ) {
             return None;
         }
 
@@ -116,7 +119,7 @@ impl shader::Program<Message> for SceneProgram {
             .map(|point| Point::new(point.x - bounds.x, point.y - bounds.y));
 
         Some(shader::Action::publish(Message::Scene(SceneInput {
-            event: event.clone(),
+            event: to_scene_local_event(event, bounds),
             position,
             over_scene,
             viewport: bounds.size(),
@@ -151,6 +154,35 @@ impl shader::Program<Message> for SceneProgram {
         } else {
             mouse::Interaction::None
         }
+    }
+}
+
+/// Converts touch event coordinates from window space to scene-local space.
+fn to_scene_local_event(event: &iced::Event, bounds: Rectangle) -> iced::Event {
+    let local = |point: Point| Point::new(point.x - bounds.x, point.y - bounds.y);
+    match event {
+        iced::Event::Touch(touch_event) => {
+            let mapped = match *touch_event {
+                touch::Event::FingerPressed { id, position } => touch::Event::FingerPressed {
+                    id,
+                    position: local(position),
+                },
+                touch::Event::FingerMoved { id, position } => touch::Event::FingerMoved {
+                    id,
+                    position: local(position),
+                },
+                touch::Event::FingerLifted { id, position } => touch::Event::FingerLifted {
+                    id,
+                    position: local(position),
+                },
+                touch::Event::FingerLost { id, position } => touch::Event::FingerLost {
+                    id,
+                    position: local(position),
+                },
+            };
+            iced::Event::Touch(mapped)
+        }
+        other => other.clone(),
     }
 }
 

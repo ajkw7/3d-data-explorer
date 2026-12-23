@@ -11,8 +11,10 @@ pub mod pipeline;
 mod scene;
 pub mod state;
 mod ui;
+mod view_settings;
 
 pub use app::run;
 pub use camera::Camera;
 pub use config::{Antialiasing, RenderConfig};
 pub use state::State;
+pub use view_settings::view_settings_path_for;

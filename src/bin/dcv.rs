@@ -46,12 +46,16 @@ fn is_csv(path: &Path) -> bool {
 }
 
 fn load(path: &Path) -> anyhow::Result<ItemMap> {
-    if is_csv(path) {
-        ItemMap::load_from_csv_file(path)
+    let (map, report) = if is_csv(path) {
+        ItemMap::load_from_csv_file_with_report(path)
     } else {
-        ItemMap::load_from_file(path)
+        ItemMap::load_from_file_with_report(path)
     }
-    .with_context(|| format!("failed to read item map {}", path.display()))
+    .with_context(|| format!("failed to read item map {}", path.display()))?;
+    for issue in report.issues() {
+        eprintln!("Warning: {}: {issue}", path.display());
+    }
+    Ok(map)
 }
 
 fn save(map: &ItemMap, path: &Path) -> anyhow::Result<()> {

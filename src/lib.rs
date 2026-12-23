@@ -85,7 +85,9 @@
 //!   "Settings" can also export just the currently-filtered items to
 //!   their own file, or import/merge another file's items in; a
 //!   "Bookmarks" panel saves/restores up to 9 named camera viewpoints,
-//!   jumpable by number key (`1`-`9`). Every discrete camera jump —
+//!   jumpable by number key (`1`-`9`). Bookmarks, filter presets, custom
+//!   colors and labels are remembered between sessions if
+//!   [`renderer::RenderConfig::view_settings_path`] is set. Every discrete camera jump —
 //!   a bookmark, `R`/a region-filter reframe, double-click/"Focus",
 //!   multi-select "Focus" — eases the camera there over about half a
 //!   second rather than snapping instantly, redirecting mid-flight
@@ -149,6 +151,13 @@
 //!
 //! See `examples/viewer.rs` for a runnable program.
 
+pub(crate) mod time {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use std::time::Instant;
+    #[cfg(target_arch = "wasm32")]
+    pub use web_time::Instant;
+}
+
 pub mod error;
 pub mod model;
 pub mod ollama;
@@ -156,8 +165,8 @@ pub mod renderer;
 
 pub use error::{ItemMapError, RendererError};
 pub use model::{
-    AxisLabels, BoundingBox, Item, ItemId, ItemMap, Position, Quadrant, RegionFilter, RegionLabels,
-    Vertical, bounding_box_of, quadrant_of, tag_color, vertical_of,
+    AxisLabels, BoundingBox, Item, ItemId, ItemMap, LoadReport, Position, Quadrant, RegionFilter,
+    RegionLabels, Vertical, bounding_box_of, quadrant_of, tag_color, vertical_of,
 };
-pub use ollama::{GeneratedItem, ItemContext, OllamaError, PropertySuggestion};
-pub use renderer::{Antialiasing, RenderConfig};
+pub use ollama::{GeneratedGraph, GeneratedItem, ItemContext, OllamaError, PropertySuggestion};
+pub use renderer::{Antialiasing, RenderConfig, view_settings_path_for};

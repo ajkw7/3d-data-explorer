@@ -15,9 +15,10 @@
 //! `renderer::state::State`'s use of them.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::model::Position;
@@ -25,6 +26,7 @@ use crate::model::Position;
 /// How long to wait for Ollama to finish generating before giving up —
 /// generous, since larger models can take a while, but finite so a
 /// stuck request doesn't hang the background thread forever.
+#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Instructs the model on the exact shape to respond in. Paired with
@@ -74,6 +76,16 @@ pub struct GeneratedItem {
     pub links: Vec<String>,
 }
 
+/// A parsed model response: every usable item, and how many array
+/// elements weren't usable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneratedGraph {
+    /// The usable items, in the model's order.
+    pub items: Vec<GeneratedItem>,
+    /// How many elements were left out for not matching the item shape.
+    pub skipped: usize,
+}
+
 /// Errors from requesting or parsing a generated graph.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -112,6 +124,7 @@ pub enum OllamaError {
     NoUsableItems,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 struct GenerateRequest<'a> {
     model: &'a str,
@@ -121,6 +134,7 @@ struct GenerateRequest<'a> {
     format: &'a str,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct GenerateResponse {
     response: String,
@@ -143,10 +157,45 @@ struct RawItem {
     y: f32,
     #[serde(default)]
     z: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_properties")]
     properties: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_links")]
     links: Vec<String>,
+}
+
+/// A JSON value as property text: strings as they are, anything else as
+/// its JSON form (`8080`, `true`, `["a"]`), and nothing for `null`.
+fn value_text(value: serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text),
+        other => Some(other.to_string()),
+    }
+}
+
+fn lenient_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(value_text(raw).unwrap_or_default())
+}
+
+fn lenient_properties<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, value)| value_text(value).map(|text| (key, text)))
+        .collect())
+}
+
+fn lenient_links<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let raw = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(value_text)
+        .collect())
 }
 
 fn default_name() -> String {
@@ -179,6 +228,7 @@ impl From<RawItem> for GeneratedItem {
 /// `host` is the server's base URL (e.g. `http://localhost:11434`,
 /// Ollama's own default); `model` is any model name already pulled
 /// there (e.g. `llama3.2`).
+#[cfg(not(target_arch = "wasm32"))]
 fn call_ollama(host: &str, model: &str, system: &str, prompt: &str) -> Result<String, OllamaError> {
     let url = format!("{}/api/generate", host.trim_end_matches('/'));
     let body = GenerateRequest {
@@ -217,6 +267,18 @@ fn call_ollama(host: &str, model: &str, system: &str, prompt: &str) -> Result<St
     Ok(envelope.response)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn call_ollama(
+    _host: &str,
+    _model: &str,
+    _system: &str,
+    _prompt: &str,
+) -> Result<String, OllamaError> {
+    Err(OllamaError::Request(
+        "Ollama is only available in the desktop viewer".to_owned(),
+    ))
+}
+
 /// Requests a generated graph from a local Ollama server and parses the
 /// result. Blocks on network I/O — call this from a background thread,
 /// not the render loop.
@@ -228,18 +290,39 @@ pub fn generate_graph(
     host: &str,
     model: &str,
     prompt: &str,
-) -> Result<Vec<GeneratedItem>, OllamaError> {
+) -> Result<GeneratedGraph, OllamaError> {
     parse_graph_response(&call_ollama(host, model, SYSTEM_PROMPT, prompt)?)
 }
 
+/// Whether `value` looks like a graph item, as opposed to a connection
+/// between two of them or something else entirely.
+fn is_item_like(value: &serde_json::Value) -> bool {
+    let has = |key| value.get(key).is_some();
+    let is_edge = (has("source") && has("target")) || (has("from") && has("to"));
+    !is_edge && ["name", "tag", "x", "y", "z"].into_iter().any(has)
+}
+
+/// Whether `value` looks like a [`RawSuggestion`].
+fn is_suggestion_like(value: &serde_json::Value) -> bool {
+    value.get("name").is_some() && value.get("value").is_some()
+}
+
 /// Parses `raw` as JSON and returns the array within it — a bare array,
-/// or the first array-valued field found in a top-level object (e.g.
-/// `{"items": [...]}`) — tolerant of the model wrapping it in a markdown
-/// code fence despite being told not to. Both quirks are observed often
-/// enough in practice to be worth handling rather than failing outright.
-/// Shared by [`parse_graph_response`] and [`parse_property_suggestions`],
-/// which only differ in what shape each array *element* must have.
-fn parse_json_array(raw: &str) -> Result<Vec<serde_json::Value>, OllamaError> {
+/// or one in a field of a top-level object (e.g. `{"items": [...]}`) —
+/// tolerant of the model wrapping it in a markdown code fence despite
+/// being told not to. Both quirks are observed often enough in practice
+/// to be worth handling rather than failing outright. Shared by
+/// [`parse_graph_response`] and [`parse_property_suggestions`], which
+/// only differ in what shape each array *element* must have.
+///
+/// Of an object's arrays, only those with an element that `fits` count.
+/// The first of the field names in `preferred` wins; without any of them,
+/// more than one such array is an error rather than a guess.
+fn parse_json_array(
+    raw: &str,
+    preferred: &[&str],
+    fits: fn(&serde_json::Value) -> bool,
+) -> Result<Vec<serde_json::Value>, OllamaError> {
     let text = strip_code_fence(raw);
 
     let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
@@ -251,17 +334,39 @@ fn parse_json_array(raw: &str) -> Result<Vec<serde_json::Value>, OllamaError> {
 
     match value {
         serde_json::Value::Array(items) => Ok(items),
-        serde_json::Value::Object(fields) => fields
-            .into_values()
-            .find_map(|field| match field {
-                serde_json::Value::Array(items) => Some(items),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                OllamaError::InvalidModelOutput(
+        serde_json::Value::Object(fields) => {
+            let mut lists: Vec<(String, Vec<serde_json::Value>)> = fields
+                .into_iter()
+                .filter_map(|(name, field)| match field {
+                    serde_json::Value::Array(items) => Some((name, items)),
+                    _ => None,
+                })
+                .collect();
+            if !lists.is_empty() && lists.iter().all(|(_, items)| items.is_empty()) {
+                return Ok(Vec::new());
+            }
+            lists.retain(|(_, items)| items.iter().any(fits));
+
+            let best = preferred.iter().find_map(|wanted| {
+                lists
+                    .iter()
+                    .position(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            });
+            match (best, lists.len()) {
+                (Some(index), _) => Ok(lists.swap_remove(index).1),
+                (None, 1) => Ok(lists.remove(0).1),
+                (None, 0) => Err(OllamaError::InvalidModelOutput(
                     "expected a JSON array of items, or an object containing one".to_owned(),
-                )
-            }),
+                )),
+                (None, _) => {
+                    let names: Vec<String> = lists.into_iter().map(|(name, _)| name).collect();
+                    Err(OllamaError::InvalidModelOutput(format!(
+                        "expected one list of items, got several: {}",
+                        truncate(&names.join(", "), 200)
+                    )))
+                }
+            }
+        }
         other => Err(OllamaError::InvalidModelOutput(format!(
             "expected a JSON array, got: {}",
             truncate(&other.to_string(), 200)
@@ -273,8 +378,10 @@ fn parse_json_array(raw: &str) -> Result<Vec<serde_json::Value>, OllamaError> {
 /// [`generate_graph`] that doesn't need a network at all, so it's
 /// exercised directly by this module's tests instead of only implicitly
 /// through a live Ollama call.
-pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError> {
-    let items: Vec<GeneratedItem> = parse_json_array(raw)?
+pub fn parse_graph_response(raw: &str) -> Result<GeneratedGraph, OllamaError> {
+    let values = parse_json_array(raw, &["items", "nodes"], is_item_like)?;
+    let total = values.len();
+    let items: Vec<GeneratedItem> = values
         .into_iter()
         .filter_map(|value| serde_json::from_value::<RawItem>(value).ok())
         .map(GeneratedItem::from)
@@ -284,7 +391,8 @@ pub fn parse_graph_response(raw: &str) -> Result<Vec<GeneratedItem>, OllamaError
         return Err(OllamaError::NoUsableItems);
     }
 
-    Ok(items)
+    let skipped = total - items.len();
+    Ok(GeneratedGraph { items, skipped })
 }
 
 /// One existing item's context sent to [`suggest_property`] — just
@@ -321,12 +429,12 @@ pub struct PropertySuggestion {
 /// [`RawItem`], deliberately lenient (a missing field is just an empty
 /// string, not a parse failure) since [`parse_property_suggestions`]
 /// already drops anything with a blank name or value, whichever way it
-/// ended up blank.
+/// ended up blank. Numbers and booleans are kept as text.
 #[derive(Deserialize)]
 struct RawSuggestion {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_text")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_text")]
     value: String,
 }
 
@@ -366,15 +474,16 @@ pub fn suggest_property(
 /// into [`PropertySuggestion`]s — the parser half, independently
 /// testable without a network the same way [`parse_graph_response`] is.
 pub fn parse_property_suggestions(raw: &str) -> Result<Vec<PropertySuggestion>, OllamaError> {
-    let suggestions: Vec<PropertySuggestion> = parse_json_array(raw)?
-        .into_iter()
-        .filter_map(|value| serde_json::from_value::<RawSuggestion>(value).ok())
-        .filter(|raw| !raw.name.is_empty() && !raw.value.is_empty())
-        .map(|raw| PropertySuggestion {
-            item_name: raw.name,
-            value: raw.value,
-        })
-        .collect();
+    let suggestions: Vec<PropertySuggestion> =
+        parse_json_array(raw, &["suggestions", "items"], is_suggestion_like)?
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<RawSuggestion>(value).ok())
+            .filter(|raw| !raw.name.is_empty() && !raw.value.is_empty())
+            .map(|raw| PropertySuggestion {
+                item_name: raw.name,
+                value: raw.value,
+            })
+            .collect();
 
     if suggestions.is_empty() {
         return Err(OllamaError::NoUsableItems);
@@ -414,7 +523,7 @@ mod tests {
 
     #[test]
     fn parses_a_bare_json_array() {
-        let items = parse_graph_response(r#"[{"name":"a","tag":"Rust","x":1.0,"y":2.0,"z":3.0,"properties":{"role":"scanner"}}]"#).unwrap();
+        let items = parse_graph_response(r#"[{"name":"a","tag":"Rust","x":1.0,"y":2.0,"z":3.0,"properties":{"role":"scanner"}}]"#).unwrap().items;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "a");
@@ -429,7 +538,7 @@ mod tests {
     #[test]
     fn strips_a_markdown_code_fence() {
         let raw = "```json\n[{\"name\":\"a\",\"tag\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
-        let items = parse_graph_response(raw).unwrap();
+        let items = parse_graph_response(raw).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].tag, "Go");
     }
@@ -438,29 +547,85 @@ mod tests {
     fn strips_a_plain_code_fence_without_a_language_tag() {
         let raw =
             "```\n[{\"name\":\"a\",\"tag\":\"Go\",\"x\":0,\"y\":0,\"z\":0,\"properties\":{}}]\n```";
-        let items = parse_graph_response(raw).unwrap();
+        let items = parse_graph_response(raw).unwrap().items;
         assert_eq!(items.len(), 1);
     }
 
     #[test]
     fn finds_an_item_array_nested_in_an_object() {
         let raw = r#"{"items":[{"name":"a","tag":"Python","x":0,"y":0,"z":0,"properties":{}}]}"#;
-        let items = parse_graph_response(raw).unwrap();
+        let items = parse_graph_response(raw).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].tag, "Python");
     }
 
     #[test]
+    fn prefers_the_items_of_an_object_over_its_edges() {
+        let edges = r#"[{"source":"a","target":"b"},{"from":"b","to":"a","name":"calls"}]"#;
+        let nodes = r#"[{"name":"a","tag":"Go"},{"name":"b","tag":"Go"}]"#;
+        for raw in [
+            format!(r#"{{"edges":{edges},"nodes":{nodes}}}"#),
+            format!(r#"{{"nodes":{nodes},"edges":{edges}}}"#),
+            format!(r#"{{"connections":{edges},"services":{nodes},"notes":["x"]}}"#),
+            format!(r#"{{"categories":[{{"name":"c"}}],"Nodes":{nodes}}}"#),
+            format!(r#"{{"items":[],"nodes":{nodes}}}"#),
+        ] {
+            let items = parse_graph_response(&raw).unwrap().items;
+            let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+            assert_eq!(names, ["a", "b"], "{raw}");
+        }
+    }
+
+    #[test]
+    fn errors_when_no_list_of_an_object_is_clearly_the_items() {
+        for raw in [
+            r#"{"edges":[{"source":"a","target":"b"}]}"#,
+            r#"{"nodes":[{"foo":1}],"edges":[{"source":"a","target":"b"}]}"#,
+            r#"{"name":"a","tag":"Go","links":["b"]}"#,
+            r#"{"databases":[{"name":"a"}],"servers":[{"name":"b"}]}"#,
+        ] {
+            let result = parse_graph_response(raw);
+            assert!(
+                matches!(result, Err(OllamaError::InvalidModelOutput(_))),
+                "{raw}: {result:?}"
+            );
+        }
+        let result = parse_graph_response(r#"{"nodes":[],"edges":[]}"#);
+        assert!(matches!(result, Err(OllamaError::NoUsableItems)));
+    }
+
+    #[test]
     fn skips_individual_malformed_items_but_keeps_the_rest() {
         let raw = r#"[{"name":"good","tag":"Rust","x":0,"y":0,"z":0,"properties":{}}, "not an object", 42]"#;
-        let items = parse_graph_response(raw).unwrap();
+        let items = parse_graph_response(raw).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "good");
     }
 
     #[test]
+    fn keeps_items_with_non_string_properties_and_null_links() {
+        let raw = r#"[
+            {"name":"api","tag":"Rust","properties":{"port":8080,"tls":true,"note":null,"tags":["a"]},"links":null},
+            {"name":"db","tag":"SQL","properties":null,"links":["api",null,7]},
+            "not an object"
+        ]"#;
+        let graph = parse_graph_response(raw).unwrap();
+
+        assert_eq!(graph.skipped, 1);
+        assert_eq!(graph.items.len(), 2);
+        let properties = &graph.items[0].properties;
+        assert_eq!(properties.get("port").map(String::as_str), Some("8080"));
+        assert_eq!(properties.get("tls").map(String::as_str), Some("true"));
+        assert_eq!(properties.get("tags").map(String::as_str), Some(r#"["a"]"#));
+        assert!(!properties.contains_key("note"));
+        assert!(graph.items[0].links.is_empty());
+        assert!(graph.items[1].properties.is_empty());
+        assert_eq!(graph.items[1].links, vec!["api".to_owned(), "7".to_owned()]);
+    }
+
+    #[test]
     fn fills_in_defaults_for_missing_fields() {
-        let items = parse_graph_response(r#"[{}]"#).unwrap();
+        let items = parse_graph_response(r#"[{}]"#).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Unnamed");
         assert_eq!(items[0].tag, "Unknown");
@@ -474,7 +639,7 @@ mod tests {
             {"name":"api","tag":"Rust","x":0,"y":0,"z":0,"properties":{},"links":["db"]},
             {"name":"db","tag":"SQL","x":1,"y":0,"z":0,"properties":{}}
         ]"#;
-        let items = parse_graph_response(raw).unwrap();
+        let items = parse_graph_response(raw).unwrap().items;
 
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].links, vec!["db".to_owned()]);
@@ -545,6 +710,25 @@ mod tests {
 
         let nested = r#"{"suggestions":[{"name":"a","value":"x"}]}"#;
         assert_eq!(parse_property_suggestions(nested).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn suggestions_come_from_the_list_with_values() {
+        let raw = r#"{"items":[{"name":"a","tag":"Go"}],"suggestions":[{"name":"a","value":"x"}]}"#;
+        let suggestions = parse_property_suggestions(raw).unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].value, "x");
+    }
+
+    #[test]
+    fn suggestions_keep_numbers_and_booleans_as_text() {
+        let raw = r#"[{"name":"a","value":8080},{"name":"b","value":false},{"name":7,"value":1.5},{"name":"c","value":null}]"#;
+        let suggestions = parse_property_suggestions(raw).unwrap();
+        let pairs: Vec<_> = suggestions
+            .iter()
+            .map(|s| (s.item_name.as_str(), s.value.as_str()))
+            .collect();
+        assert_eq!(pairs, [("a", "8080"), ("b", "false"), ("7", "1.5")]);
     }
 
     #[test]

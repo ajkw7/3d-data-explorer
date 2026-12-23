@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::model::{AxisLabels, RegionLabels};
+use crate::model::{AxisLabels, LoadReport, RegionLabels};
 
 /// Antialiasing level. An enum, not a raw sample count, because `wgpu`
 /// only guarantees a handful of sample counts across backends — this
@@ -52,8 +52,19 @@ pub struct RenderConfig {
     /// only when `items` was actually loaded from `path`; the final,
     /// possibly-edited map is also handed back from
     /// [`crate::renderer::run`] on exit regardless, for a caller that
-    /// wants to persist it some other way.
+    /// wants to persist it some other way. Closing the window with
+    /// unsaved changes asks whether to save them here first.
     pub save_path: Option<PathBuf>,
+    /// Where bookmarks, filter presets, custom colors and labels are kept
+    /// between sessions, usually
+    /// [`view_settings_path_for`](super::view_settings_path_for) the file
+    /// `items` came from. Read on start and written as they change.
+    /// `None` (the default) forgets them on exit.
+    pub view_settings_path: Option<PathBuf>,
+    /// What went wrong while loading `items`, if anything (see
+    /// [`crate::model::ItemMap::load_from_file_with_report`]). Shown to
+    /// the user, who then has to confirm the first save to `save_path`.
+    pub load_report: LoadReport,
     /// The window's starting `(width, height)`, in logical pixels.
     /// `None` (the default) keeps the original hardcoded 1280x800 — the
     /// window is still ordinarily resizable by the user regardless, this
@@ -74,6 +85,8 @@ impl Default for RenderConfig {
             axis_labels: AxisLabels::default(),
             region_labels: RegionLabels::default(),
             save_path: None,
+            view_settings_path: None,
+            load_report: LoadReport::default(),
             initial_window_size: None,
         }
     }
