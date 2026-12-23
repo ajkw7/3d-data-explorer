@@ -111,9 +111,10 @@ impl Instance {
 }
 
 /// Whether `item`'s name, tag, or any property key/value contains
-/// `query` (case-insensitive). An empty `query` matches everything, so
-/// callers can pass the search box's live draft straight through without
-/// special-casing "nothing typed yet".
+/// `query` (case-insensitive). A property without a value doesn't count:
+/// the renderer gives every item every key, blank where it isn't set. An
+/// empty `query` matches everything, so callers can pass the search box's
+/// live draft straight through without special-casing "nothing typed yet".
 pub fn item_matches_search(item: &Item, query: &str) -> bool {
     if query.is_empty() {
         return true;
@@ -123,7 +124,8 @@ pub fn item_matches_search(item: &Item, query: &str) -> bool {
     item.name().to_lowercase().contains(&query)
         || item.tag().to_lowercase().contains(&query)
         || item.properties().iter().any(|(key, value)| {
-            key.to_lowercase().contains(&query) || value.to_lowercase().contains(&query)
+            !value.is_empty()
+                && (key.to_lowercase().contains(&query) || value.to_lowercase().contains(&query))
         })
 }
 
@@ -374,7 +376,7 @@ const GROUP_BOX_PADDING: f32 = 0.6;
 
 /// [`build_group_boxes`]'s `group_by` parameter: the property key, its
 /// group -> color map, and (for a numeric property only) its exact
-/// value -> bucket-label map — a named alias since the bare nested
+/// value -> bucket map — a named alias since the bare nested
 /// tuple otherwise trips `clippy::type_complexity`.
 pub type GroupBy<'a> = Option<(
     &'a str,
@@ -406,7 +408,7 @@ pub type GroupBy<'a> = Option<(
 /// (see `state::numeric_buckets_for`) their value falls into instead,
 /// same as the "Properties" panel's own numeric rows already bucket
 /// instead of listing one row per exact value. `colors` is keyed by
-/// group (a bucket's range label in the numeric case, same as `state::
+/// group (a bucket's own key in the numeric case, same as `state::
 /// render`'s `group_by_colors`), not by raw value.
 pub fn build_group_boxes(
     items: &[Item],
@@ -1420,6 +1422,16 @@ mod tests {
         assert!(item_matches_search(&item, "discovery"));
         assert!(item_matches_search(&item, "role"));
         assert!(!item_matches_search(&item, "python"));
+    }
+
+    #[test]
+    fn item_matches_search_ignores_the_key_of_a_blank_property() {
+        let item = Item::new("a", "net_scanner", "Rust", Position::new(0.0, 0.0, 0.0))
+            .with_property("owner", "")
+            .with_property("role", "x");
+
+        assert!(!item_matches_search(&item, "owner"));
+        assert!(item_matches_search(&item, "role"));
     }
 
     #[test]

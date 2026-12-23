@@ -25,9 +25,10 @@ use super::message::{
 use super::overlay;
 use super::state::{
     DEFAULT_NUMERIC_BUCKET_COUNT, GRADIENT_CONTRAST_RANGE, GenerationStatus, MAX_BOOKMARKS,
-    MAX_CUBE_SCALE, MAX_FILTER_PRESETS, MIN_CUBE_SCALE, SaveStatus, State,
-    bucket_gradient_position, bucket_label,
+    MAX_CUBE_SCALE, MAX_FILTER_PRESETS, MIN_CUBE_SCALE, NO_FILES_MESSAGE, Prompt, SaveStatus,
+    State, bucket_gradient_position, bucket_label,
 };
+use super::view_settings::ViewStore;
 
 type El<'a> = Element<'a, UiMessage>;
 
@@ -47,10 +48,33 @@ const MAX_ITEM_LIST_ROWS: usize = 500;
 /// Sanity cap on columns in the multi-item comparison table.
 const MAX_COMPARE_ITEMS: usize = 6;
 
+// The web build only has its bundled Fira Sans, which lacks the symbols used on the desktop.
+#[cfg(not(target_arch = "wasm32"))]
+const OPEN_MARK: &str = "▾";
+#[cfg(not(target_arch = "wasm32"))]
+const CLOSED_MARK: &str = "▸";
+#[cfg(not(target_arch = "wasm32"))]
+const RESET_MARK: &str = "⟲";
+#[cfg(not(target_arch = "wasm32"))]
+const SELECTED_MARK: &str = "☑ ";
+#[cfg(target_arch = "wasm32")]
+const OPEN_MARK: &str = "−";
+#[cfg(target_arch = "wasm32")]
+const CLOSED_MARK: &str = "+";
+#[cfg(target_arch = "wasm32")]
+const RESET_MARK: &str = "Reset";
+#[cfg(target_arch = "wasm32")]
+const SELECTED_MARK: &str = "√ ";
+
+#[cfg(not(target_arch = "wasm32"))]
 const BOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..Font::DEFAULT
 };
+/// Named, because browsers have no font behind the generic families and would draw nothing.
+/// Regular, because that is the only weight bundled.
+#[cfg(target_arch = "wasm32")]
+const BOLD: Font = Font::with_name("Fira Sans");
 
 /// Presentation-only state: which panels/sections are expanded, numeric
 /// field drafts, and which inline color editor is open.
@@ -103,6 +127,14 @@ impl UiState {
         } else {
             self.color_editor = Some(target);
         }
+    }
+
+    /// Whether no numeric field matching `predicate` shows something that
+    /// isn't a number. What such a field last held must not be used.
+    pub(super) fn numbers_readable(&self, predicate: impl Fn(&NumField) -> bool) -> bool {
+        self.number_drafts
+            .iter()
+            .all(|(field, text)| !predicate(field) || parse_number(text).is_some())
     }
 
     /// Drops the drafts of every numeric field matching `predicate`.
@@ -263,25 +295,54 @@ fn plural(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-/// Formats one end of a numeric bucket's range: a plain integer when it
-/// is one, otherwise one decimal.
-pub(super) fn format_range_bound(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{value:.0}")
+/// How many decimals tell apart the ends of a numeric bucket `step` wide,
+/// which is 1, 2 or 5 times a power of ten (see `state::nice_step`).
+pub(super) fn decimals_for_step(step: f64) -> usize {
+    // The margin is for a step that comes out slightly too small.
+    let magnitude = (step.log10() + 0.05).floor();
+    // A step of 0 is one lost in the rounding of very large values.
+    if step > 0.0 && magnitude < 0.0 {
+        -magnitude as usize
     } else {
-        format!("{value:.1}")
+        0
     }
+}
+
+/// Formats one end of a numeric bucket's range with up to `decimals`
+/// decimals, or in scientific notation if that takes too many.
+pub(super) fn format_range_bound(value: f64, decimals: usize) -> String {
+    const MAX_DECIMALS: usize = 6;
+    if decimals > MAX_DECIMALS && value != 0.0 {
+        let digits = value.abs().log10().floor() + decimals as f64;
+        // An `f64` has no more than 17 digits.
+        return format!("{value:.*e}", digits.clamp(0.0, 16.0) as usize);
+    }
+    trim_zeros(&format!("{value:.*}", decimals.min(MAX_DECIMALS)))
+}
+
+/// Drops the trailing zeros of a number's decimals.
+fn trim_zeros(text: &str) -> String {
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    };
+    if text == "-0" { "0" } else { text }.to_owned()
 }
 
 /// A numeric field's display text, without trailing zeros.
 fn format_number(value: f32) -> String {
-    let text = format!("{value:.3}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" {
-        "0".to_owned()
-    } else {
-        text.to_owned()
+    trim_zeros(&format!("{value:.3}"))
+}
+
+/// Parses a numeric field's text, rejecting non-finite values. A blank field
+/// is 0, which is also what it shows as its placeholder.
+pub(super) fn parse_number(text: &str) -> Option<f32> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(0.0);
     }
+    text.parse().ok().filter(|value: &f32| value.is_finite())
 }
 
 /// A floating panel with a collapsible header.
@@ -295,7 +356,7 @@ fn panel<'a>(
     let open = ui.is_open(id);
     let header = button(
         row![
-            text(if open { "▾" } else { "▸" })
+            text(if open { OPEN_MARK } else { CLOSED_MARK })
                 .size(14)
                 .style(weak_style),
             text(title).size(14).font(BOLD),
@@ -324,7 +385,7 @@ fn section<'a>(ui: &UiState, key: String, title: String, body: impl FnOnce() -> 
     let open = ui.section_open(&key);
     let header = button(
         row![
-            text(if open { "▾" } else { "▸" })
+            text(if open { OPEN_MARK } else { CLOSED_MARK })
                 .size(12)
                 .style(weak_style),
             text(title).size(13),
@@ -500,7 +561,8 @@ fn filter_row<'a>(
         .push(swatch_toggle(color, hidden, on_toggle))
         .push(color_button(color, target.clone()));
     if has_custom_color {
-        controls = controls.push(small_btn("⟲").on_press(UiMessage::ColorReset(target.clone())));
+        controls =
+            controls.push(small_btn(RESET_MARK).on_press(UiMessage::ColorReset(target.clone())));
     }
     controls = controls
         .push(
@@ -521,7 +583,13 @@ fn filter_row<'a>(
 /// Every panel layer, stacked: the left/right panel columns, the minimap,
 /// the Help panel, and the free-fly HUD.
 pub(super) fn panels<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
-    let mut left = Column::new().spacing(12).push(search_panel(state, ui));
+    let mut left = Column::new().spacing(12);
+    if let Some(store) = &state.view_store
+        && (store.notice.is_some() || store.error.is_some())
+    {
+        left = left.push(view_notice(store));
+    }
+    left = left.push(search_panel(state, ui));
     left = left.push(regions_panel(state, ui));
     if state.show_axis_labels_panel {
         left = left.push(axis_labels_panel(state, ui));
@@ -594,7 +662,95 @@ pub(super) fn panels<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
         );
     }
 
+    if let Some(prompt) = &state.prompt {
+        layers = layers.push(prompt_dialog(state, prompt));
+    }
+
     layers.into()
+}
+
+/// The question blocking the window, over a dimmed background that keeps
+/// clicks from reaching anything else.
+fn prompt_dialog<'a>(state: &'a State, prompt: &'a Prompt) -> El<'a> {
+    let mut content = Column::new().spacing(10);
+    let mut buttons = Row::new().spacing(8);
+    match prompt {
+        Prompt::LoadIssues => {
+            content = content
+                .push(strong("This file did not load completely"))
+                .push(label(state.load_report.summary()))
+                .push(label(
+                    "The file itself has not been changed. Saving over it will ask first.",
+                ));
+            buttons = buttons.push(btn("OK").on_press(UiMessage::PromptConfirm));
+        }
+        Prompt::LossySave => {
+            content = content
+                .push(strong("Save over a file that did not load completely?"))
+                .push(label(state.load_report.summary()))
+                .push(label("Saving makes these losses permanent."));
+            buttons = buttons
+                .push(danger_btn("Save anyway".to_owned()).on_press(UiMessage::PromptConfirm))
+                .push(btn("Cancel").on_press(UiMessage::PromptCancel));
+        }
+        Prompt::UnsavedChanges(_) => {
+            content = content.push(strong("Save changes before closing?"));
+            if let SaveStatus::Error(message) = &state.save_status {
+                content = content.push(
+                    text(format!("The last save failed: {message}"))
+                        .size(13)
+                        .style(danger_style),
+                );
+            }
+            let save = if state.is_source_lossy() {
+                content = content
+                    .push(label("This file did not load completely:"))
+                    .push(label(state.load_report.summary()))
+                    .push(label("Saving makes these losses permanent."));
+                danger_btn("Save anyway".to_owned())
+            } else {
+                btn("Save")
+            };
+            buttons = buttons
+                .push(save.on_press(UiMessage::PromptConfirm))
+                .push(danger_btn("Discard".to_owned()).on_press(UiMessage::PromptDiscard))
+                .push(btn("Cancel").on_press(UiMessage::PromptCancel));
+        }
+        Prompt::OverwriteExport { path, is_source } => {
+            content = content
+                .push(strong("Replace the existing file?"))
+                .push(label(path.display().to_string()));
+            if *is_source {
+                content = content.push(label(
+                    "This is the file you opened. Exporting keeps only the visible items in it.",
+                ));
+            }
+            buttons = buttons
+                .push(danger_btn("Replace".to_owned()).on_press(UiMessage::PromptConfirm))
+                .push(btn("Cancel").on_press(UiMessage::PromptCancel));
+        }
+        Prompt::OverwriteScreenshot { path, .. } => {
+            content = content
+                .push(strong("Replace the existing file?"))
+                .push(label(path.display().to_string()));
+            buttons = buttons
+                .push(danger_btn("Replace".to_owned()).on_press(UiMessage::PromptConfirm))
+                .push(btn("Cancel").on_press(UiMessage::PromptCancel));
+        }
+    }
+    opaque(
+        container(
+            container(content.push(buttons))
+                .padding(16)
+                .max_width(480)
+                .style(panel_style),
+        )
+        .center(Length::Fill)
+        .style(|_: &Theme| container::Style {
+            background: Some(Background::Color(Color::BLACK.scale_alpha(0.5))),
+            ..container::Style::default()
+        }),
+    )
 }
 
 fn search_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
@@ -785,7 +941,7 @@ fn help_panel<'a>() -> El<'a> {
                 separator(),
                 grid,
                 separator(),
-                weak("Ignored while a text field has focus"),
+                weak("Single keys, Tab and Ctrl+D are ignored while a text field has focus"),
             ]
             .spacing(6),
         )
@@ -1350,6 +1506,24 @@ fn comparison_many<'a>(items: &[&'a Item]) -> El<'a> {
         .into()
 }
 
+/// What the user should know about the saved view settings file.
+fn view_notice(store: &ViewStore) -> El<'_> {
+    let mut content = Column::new().spacing(6);
+    if let Some(error) = &store.error {
+        content = content.push(text(error).size(12).style(danger_style));
+    }
+    if let Some(notice) = &store.notice {
+        content = content.push(text(notice).size(12));
+    }
+    let content = content.push(small_btn("Dismiss").on_press(UiMessage::DismissViewNotice));
+    opaque(
+        container(content)
+            .padding(10)
+            .width(Length::Fixed(LEFT_STACK_PANEL_WIDTH))
+            .style(panel_style),
+    )
+}
+
 /// Save the current camera view by name, and jump back via "Go" or its
 /// number key.
 fn bookmarks_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
@@ -1432,7 +1606,7 @@ fn items_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
                 let is_compare = state.compare_id.as_ref() == Some(id);
                 let is_shown = state.selected_id.as_ref() == Some(id) || is_compare;
                 let marker = if state.multi_selected.contains(id) {
-                    "☑ "
+                    SELECTED_MARK
                 } else {
                     ""
                 };
@@ -1481,6 +1655,7 @@ fn items_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
         if !state.multi_selected.is_empty() {
             let count = state.multi_selected.len();
             let form = &state.bulk_edit_form;
+            let can_move = ui.numbers_readable(|field| matches!(field, NumField::BulkMove(_)));
             let can_set_tag = !form.tag.trim().is_empty();
             let can_set_property = !form.property_key.trim().is_empty();
             content = content
@@ -1502,11 +1677,17 @@ fn items_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
                         number_input("dx", NumField::BulkMove(0), form.dx, ui),
                         number_input("dy", NumField::BulkMove(1), form.dy, ui),
                         number_input("dz", NumField::BulkMove(2), form.dz, ui),
-                        btn("Move").on_press(UiMessage::BulkMove),
+                        btn("Move").on_press_maybe(can_move.then_some(UiMessage::BulkMove)),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
                 )
+                .push(if can_move {
+                    form.move_error
+                        .map(|error| text(error).size(12).style(danger_style))
+                } else {
+                    Some(weak("Offsets must be numbers"))
+                })
                 .push(
                     row![
                         input("tag", &form.tag)
@@ -1552,7 +1733,9 @@ fn items_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
 
 fn add_item_fields<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
     let form = &state.new_item_form;
-    let can_submit = !form.name.trim().is_empty() && !form.tag.trim().is_empty();
+    let named = !form.name.trim().is_empty() && !form.tag.trim().is_empty();
+    let placed = ui.numbers_readable(|field| matches!(field, NumField::NewItem(_)));
+    let can_submit = named && placed;
     let mut content = column![
         field_row(
             "Name",
@@ -1580,8 +1763,11 @@ fn add_item_fields<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
         btn("Add Item").on_press_maybe(can_submit.then_some(UiMessage::AddItem)),
     ]
     .spacing(5);
-    if !can_submit {
+    if !named {
         content = content.push(weak("Name and tag are required"));
+    }
+    if !placed {
+        content = content.push(weak("Position must be numbers"));
     }
     content.into()
 }
@@ -1763,8 +1949,8 @@ fn property_section<'a>(
         .spacing(6)
         .align_y(Alignment::Center);
         if style != Default::default() {
-            gradient_row =
-                gradient_row.push(small_btn("⟲").on_press(UiMessage::GradientReset(key.clone())));
+            gradient_row = gradient_row
+                .push(small_btn(RESET_MARK).on_press(UiMessage::GradientReset(key.clone())));
         }
 
         content = content
@@ -1907,10 +2093,18 @@ fn stats_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
                 let summary = if let Some(buckets) = derived.numeric_property_buckets.get(key) {
                     let low = buckets.first().map_or(0.0, |bucket| bucket.low);
                     let high = buckets.last().map_or(0.0, |bucket| bucket.high);
-                    let range =
-                        format!("{} – {}", format_range_bound(low), format_range_bound(high));
+                    let step = buckets.first().map_or(1.0, |bucket| bucket.high - low);
+                    let decimals = decimals_for_step(step);
+                    let range = format!(
+                        "{} – {}",
+                        format_range_bound(low, decimals),
+                        format_range_bound(high, decimals)
+                    );
                     match derived.numeric_averages.get(key) {
-                        Some(average) => format!("{range}, avg {}", format_range_bound(*average)),
+                        Some(average) => {
+                            let average = format_range_bound(*average, decimals + 1);
+                            format!("{range}, avg {average}")
+                        }
                         None => range,
                     }
                 } else {
@@ -2071,7 +2265,11 @@ fn settings_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
             content = content.push(separator());
 
             let exporting = matches!(state.export_status, SaveStatus::InProgress);
-            let can_export = !exporting && !state.export_path_draft.trim().is_empty();
+            let files = state.files_available;
+            let can_export = files && !exporting && !state.export_path_draft.trim().is_empty();
+            if !files {
+                content = content.push(weak(NO_FILES_MESSAGE)).push(separator());
+            }
             content = content
                 .push(strong("Export visible items"))
                 .push(weak("A \".csv\" path exports CSV, anything else JSON"))
@@ -2093,7 +2291,7 @@ fn settings_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
             content = content.push(separator());
 
             let importing = matches!(state.import_status, SaveStatus::InProgress);
-            let can_import = !importing && !state.import_path_draft.trim().is_empty();
+            let can_import = files && !importing && !state.import_path_draft.trim().is_empty();
             content = content
             .push(strong("Import from..."))
             .push(weak(
@@ -2114,10 +2312,17 @@ fn settings_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
             if let Some(line) = save_status_line(&state.import_status, "Imported") {
                 content = content.push(line);
             }
+            if !state.import_report.is_empty() {
+                content = content.push(
+                    text(state.import_report.summary())
+                        .size(12)
+                        .style(danger_style),
+                );
+            }
             content = content.push(separator());
 
             let capturing = matches!(state.screenshot_status, SaveStatus::InProgress);
-            let can_capture = !capturing && !state.screenshot_path_draft.trim().is_empty();
+            let can_capture = files && !capturing && !state.screenshot_path_draft.trim().is_empty();
             content = content
                 .push(strong("Screenshot"))
                 .push(weak("Saves the window as currently shown, as a PNG"))
@@ -2212,7 +2417,13 @@ fn settings_panel<'a>(state: &'a State, ui: &'a UiState) -> El<'a> {
             if let Some(line) = generation_status_line(
                 &state.generation_status,
                 UiMessage::CancelGenerate,
-                |count| format!("Added {} generated", plural(count, "item", "items")),
+                |count| {
+                    let added = format!("Added {} generated", plural(count, "item", "items"));
+                    match state.generation_skipped {
+                        0 => added,
+                        skipped => format!("{added}, skipped {skipped} unusable"),
+                    }
+                },
             ) {
                 content = content.push(line);
             }
@@ -2314,5 +2525,36 @@ mod tests {
         assert!(color.r.abs() < 1e-5);
         assert!((color.g - 1.0).abs() < 1e-5);
         assert!(color.b.abs() < 1e-5);
+    }
+
+    #[test]
+    fn format_range_bound_keeps_what_the_step_needs() {
+        let bound = |value, step| format_range_bound(value, decimals_for_step(step));
+        assert_eq!(bound(900.0, 900.0), "900");
+        assert_eq!(bound(-0.5, 0.5), "-0.5");
+        assert_eq!(bound(1.0, 0.5), "1");
+        assert_eq!(bound(0.1 * 3.0, 0.1), "0.3");
+        assert_eq!(bound(0.02, 0.03 - 0.02), "0.02");
+        assert_eq!(bound(1000.25, 0.05), "1000.25");
+        assert_eq!(bound(3e-9, 1e-9), "3e-9");
+        assert_eq!(bound(0.0, 1e-9), "0");
+        assert_eq!(bound(1.000000003, 1e-9), "1.000000003e0");
+        assert_eq!(bound(1e17, 0.0), "100000000000000000");
+        assert_eq!(bound(1.0, 1e-300), "1.0000000000000000e0");
+    }
+
+    #[test]
+    fn a_blank_number_is_zero_and_an_unreadable_one_is_noticed() {
+        assert_eq!(parse_number(" "), Some(0.0));
+        let ui = UiState {
+            number_drafts: [
+                (NumField::NewItem(1), "-".to_owned()),
+                (NumField::BulkMove(0), String::new()),
+            ]
+            .into(),
+            ..UiState::default()
+        };
+        assert!(ui.numbers_readable(|field| matches!(field, NumField::BulkMove(_))));
+        assert!(!ui.numbers_readable(|field| matches!(field, NumField::NewItem(_))));
     }
 }

@@ -8,22 +8,30 @@
 //! rebuild what's derived and record the undo history.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use glam::Vec3;
 use iced::widget::text_editor;
 use iced::{Task, window};
+use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::write_atomically;
 use crate::model::{
-    AxisLabels, Item, ItemId, ItemMap, Position, Quadrant, RegionFilter, RegionLabels, Vertical,
-    bounding_box_of, quadrant_of, tag_color, vertical_of,
+    AxisLabels, Item, ItemId, ItemMap, LoadReport, MAX_ITEMS, Position, Quadrant, RegionFilter,
+    RegionLabels, Vertical, bounding_box_of, quadrant_of, tag_color, vertical_of,
 };
-use crate::ollama::{self, GeneratedItem};
+use crate::ollama::{self, GeneratedGraph, GeneratedItem};
 
 use super::{
-    camera::{AspectRatio, Camera},
+    camera::{AspectRatio, Camera, CameraConfig},
     config::RenderConfig,
     geometry::{
         DEFAULT_GRADIENT_HIGH, DEFAULT_GRADIENT_LOW, LineVertex, MAX_SIZE_SCALE, MIN_SIZE_SCALE,
@@ -34,11 +42,20 @@ use super::{
     message::Message,
     scene::{SceneGeometry, Versioned},
     ui,
+    view_settings::{self, ViewSettings, ViewStore},
 };
 
 /// World-space radius (cube half-extent doubled) used for the ray-sphere
 /// pick test — generous enough to make small cubes easy to click.
 const PICK_RADIUS: f32 = 0.6;
+
+/// A click this many pixels from an item's center still picks it if it hits
+/// nothing else, so that items too far away to aim at can be clicked.
+const PICK_DISTANCE_PX: f32 = 3.0;
+
+/// Why nothing can be saved, exported or imported in the browser build.
+pub(super) const NO_FILES_MESSAGE: &str =
+    "Files need the desktop version. Changes made here are lost when the page closes.";
 
 /// Wireframe half-extent for the selection-highlight box, slightly
 /// larger than an item's own unit cube (half-extent 0.5) so it reads as
@@ -64,7 +81,9 @@ pub(super) const MAX_CUBE_SCALE: f32 = 3.0;
 
 /// Builds an id of the form `"{prefix}-{n}"`, trying successive ordinals
 /// starting at `*next_ordinal` (and leaving it one past whichever is
-/// returned) until landing on one not already used by `items`. A loaded
+/// returned) until landing on one not already used by `items`, neither by an
+/// item nor by a link: a link to a deleted item stays in place (see
+/// [`Item::links`]), and must not end up at an unrelated new one. A loaded
 /// `ItemMap` is caller-supplied and may already contain ids in this
 /// exact `prefix-N` shape (e.g. a file this same app previously saved
 /// items into under a different session), so a purely monotonic counter
@@ -74,7 +93,11 @@ pub(super) const MAX_CUBE_SCALE: f32 = 3.0;
 /// enforces uniqueness), breaking every id-keyed lookup (selection,
 /// picking, deletion) between them.
 fn fresh_item_id(items: &[Item], next_ordinal: &mut u64, prefix: &str) -> String {
-    let existing: HashSet<&str> = items.iter().map(|item| item.id().as_str()).collect();
+    let existing: HashSet<&str> = items
+        .iter()
+        .flat_map(|item| std::iter::once(item.id()).chain(item.links()))
+        .map(ItemId::as_str)
+        .collect();
     loop {
         let candidate = format!("{prefix}-{next_ordinal}");
         *next_ordinal += 1;
@@ -116,12 +139,16 @@ fn duplicate_of(item: &Item, id: String) -> Item {
 /// — the only real behavior in [`State::import_from`] — is testable
 /// without a running `State`.
 fn merge_items(items: &mut Vec<Item>, loaded: &ItemMap) {
-    for item in loaded.iter() {
-        match items.iter_mut().find(|existing| existing.id() == item.id()) {
-            Some(existing) => *existing = item.clone(),
-            None => items.push(item.clone()),
+    let mut replaced = HashSet::new();
+    for existing in items.iter_mut() {
+        if let Some(item) = loaded.get(existing.id())
+            && replaced.insert(item.id())
+        {
+            *existing = item.clone();
         }
     }
+    let new = loaded.iter().filter(|item| !replaced.contains(item.id()));
+    items.extend(new.cloned());
 }
 
 /// Whether `path`'s extension is `.csv`, case-insensitively — the switch
@@ -156,6 +183,25 @@ fn backfill_property_keys(items: &mut [Item]) -> BTreeSet<String> {
         }
     }
     all_keys
+}
+
+/// Every `(item, key)` whose value is blank. Taken from loaded items
+/// before [`backfill_property_keys`] runs, it tells blanks that are really
+/// in the data from the ones that only exist for the panels.
+fn blank_properties<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+) -> impl Iterator<Item = (ItemId, String)> {
+    items.into_iter().flat_map(|item| {
+        item.properties()
+            .iter()
+            .filter(|(_, value)| value.is_empty())
+            .map(|(key, _)| (item.id().clone(), key.clone()))
+    })
+}
+
+/// Whether both paths name the same existing file.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The id to select next when cycling with `Tab`/`Shift+Tab` through
@@ -250,11 +296,7 @@ fn push_capped<T>(stack: &mut Vec<T>, value: T, cap: usize) {
 /// (capped, see [`push_capped`]) and returns the popped value to become
 /// the new current state. `None` (`to` left untouched) when `from` was
 /// empty — nothing to undo/redo.
-fn step_history(
-    from: &mut Vec<Vec<Item>>,
-    to: &mut Vec<Vec<Item>>,
-    current: Vec<Item>,
-) -> Option<Vec<Item>> {
+fn step_history<T>(from: &mut Vec<T>, to: &mut Vec<T>, current: T) -> Option<T> {
     let popped = from.pop()?;
     push_capped(to, current, MAX_UNDO_STEPS);
     Some(popped)
@@ -266,16 +308,157 @@ fn step_history(
 /// (`redo_stack` untouched) when nothing actually changed, so a frame
 /// where a UI pass ran but nothing was really edited — the overwhelming
 /// majority of them — doesn't pollute the undo history with a no-op step.
-fn record_undo_step(
-    undo_stack: &mut Vec<Vec<Item>>,
-    redo_stack: &mut Vec<Vec<Item>>,
-    before: Vec<Item>,
+fn record_undo_step<T: AsRef<[Item]>>(
+    undo_stack: &mut Vec<T>,
+    redo_stack: &mut Vec<T>,
+    before: T,
     current: &[Item],
 ) {
-    if before.as_slice() != current {
+    if before.as_ref() != current {
         push_capped(undo_stack, before, MAX_UNDO_STEPS);
         redo_stack.clear();
     }
+}
+
+/// One undo or redo step: a state to return to. Colors, hidden values and
+/// the like aren't undone themselves, but follow the items when a rename or
+/// removal that also changed them is.
+#[derive(Clone, Debug, Default)]
+struct Step {
+    items: Vec<Item>,
+    explicit_blanks: HashSet<(ItemId, String)>,
+    /// What the edit between this state and the later one next to it did to
+    /// the view settings.
+    edit: ViewEdit,
+    /// The settings of property keys that were gone after leaving this state.
+    dropped: Vec<KeySettings>,
+}
+
+impl AsRef<[Item]> for Step {
+    fn as_ref(&self) -> &[Item] {
+        &self.items
+    }
+}
+
+/// An edit that changes view settings along with the items.
+// Large, but there is only one per undo step, next to a copy of every item.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Default)]
+enum ViewEdit {
+    #[default]
+    None,
+    RenameTag {
+        old: String,
+        new: String,
+        hidden: Moved<()>,
+        color: Moved<[f32; 3]>,
+    },
+    RenameValue {
+        key: String,
+        old: String,
+        new: String,
+        hidden: Moved<()>,
+        color: Moved<[f32; 3]>,
+    },
+    RenameKey {
+        old: String,
+        new: String,
+        hidden_values: Moved<HashSet<String>>,
+        value_colors: Moved<HashMap<String, [f32; 3]>>,
+        hidden_buckets: Moved<HashSet<(u64, u64)>>,
+        bucket_count: Moved<usize>,
+        gradient: Moved<GradientStyle>,
+    },
+    RemoveKey(String),
+}
+
+/// What a setting's old and new name held before [`move_setting`].
+#[derive(Clone, Debug)]
+struct Moved<V> {
+    old: Option<V>,
+    new: Option<V>,
+}
+
+/// A setting per name: a map to values, or just a set of names.
+trait SettingsByName {
+    type Value: Clone + PartialEq;
+    fn take(&mut self, name: &str) -> Option<Self::Value>;
+    fn put(&mut self, name: &str, value: Self::Value);
+}
+
+impl<V: Clone + PartialEq> SettingsByName for HashMap<String, V> {
+    type Value = V;
+    fn take(&mut self, name: &str) -> Option<V> {
+        self.remove(name)
+    }
+    fn put(&mut self, name: &str, value: V) {
+        self.insert(name.to_owned(), value);
+    }
+}
+
+impl SettingsByName for HashSet<String> {
+    type Value = ();
+    fn take(&mut self, name: &str) -> Option<()> {
+        self.remove(name).then_some(())
+    }
+    fn put(&mut self, name: &str, (): ()) {
+        self.insert(name.to_owned());
+    }
+}
+
+/// Makes the setting of `old`, if it has one, that of `new`.
+fn move_setting<S: SettingsByName>(settings: &mut S, old: &str, new: &str) -> Moved<S::Value> {
+    let moved = Moved {
+        old: settings.take(old),
+        new: settings.take(new),
+    };
+    if let Some(value) = moved.old.as_ref().or(moved.new.as_ref()) {
+        settings.put(new, value.clone());
+    }
+    moved
+}
+
+/// Undoes [`move_setting`]. A setting that was changed since goes back to
+/// the old name as it is now.
+fn move_setting_back<S: SettingsByName>(
+    settings: &mut S,
+    old: &str,
+    new: &str,
+    moved: Moved<S::Value>,
+) {
+    let current = settings.take(new);
+    let unchanged = current.as_ref() == moved.old.as_ref().or(moved.new.as_ref());
+    settings.take(old);
+    if let Some(value) = if unchanged { moved.old } else { current } {
+        settings.put(old, value);
+    }
+    if let Some(value) = moved.new {
+        settings.put(new, value);
+    }
+}
+
+/// The view settings of a property key that is gone, to put back if an undo
+/// or redo brings it back.
+#[derive(Clone, Debug)]
+struct KeySettings {
+    key: String,
+    hidden_values: Option<HashSet<String>>,
+    value_colors: Option<HashMap<String, [f32; 3]>>,
+    hidden_buckets: Option<HashSet<(u64, u64)>>,
+    bucket_count: Option<usize>,
+    gradient: Option<GradientStyle>,
+    colored_by: bool,
+    sized_by: bool,
+    grouped_by: bool,
+}
+
+/// The property keys of `items`, which all have the same ones after
+/// [`backfill_property_keys`].
+fn shared_property_keys(items: &[Item]) -> BTreeSet<String> {
+    items
+        .first()
+        .map(|item| item.properties().keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// A short, human-readable summary of what changed between `before` and
@@ -330,12 +513,12 @@ fn describe_change(before: &[Item], after: &[Item]) -> String {
 /// each describes the edit that a single `Ctrl+Z` at that point in the
 /// stack would undo (see [`describe_change`]), so row `i` (0-indexed)
 /// corresponds to calling [`State::undo_to`] with `i + 1`.
-fn undo_history_labels(undo_stack: &[Vec<Item>], current: &[Item]) -> Vec<String> {
+fn undo_history_labels<T: AsRef<[Item]>>(undo_stack: &[T], current: &[Item]) -> Vec<String> {
     let mut labels = Vec::with_capacity(undo_stack.len());
     let mut next = current;
     for step in undo_stack.iter().rev() {
-        labels.push(describe_change(step, next));
-        next = step;
+        labels.push(describe_change(step.as_ref(), next));
+        next = step.as_ref();
     }
     labels
 }
@@ -345,12 +528,12 @@ fn undo_history_labels(undo_stack: &[Vec<Item>], current: &[Item]) -> Vec<String
 /// takes from the back), so no reversal of the *pairing* is needed, only
 /// of the iteration order to walk from the back. Row `i` corresponds to
 /// [`State::redo_to`] with `i + 1`.
-fn redo_history_labels(redo_stack: &[Vec<Item>], current: &[Item]) -> Vec<String> {
+fn redo_history_labels<T: AsRef<[Item]>>(redo_stack: &[T], current: &[Item]) -> Vec<String> {
     let mut labels = Vec::with_capacity(redo_stack.len());
     let mut previous = current;
     for step in redo_stack.iter().rev() {
-        labels.push(describe_change(previous, step));
-        previous = step;
+        labels.push(describe_change(previous, step.as_ref()));
+        previous = step.as_ref();
     }
     labels
 }
@@ -358,9 +541,11 @@ fn redo_history_labels(redo_stack: &[Vec<Item>], current: &[Item]) -> Vec<String
 /// A sane default compass-arm reach for an empty or single-point map.
 const DEFAULT_COMPASS_REACH: f32 = 6.0;
 
+/// How far the compass and the minimap have to reach from the origin, which
+/// is where both have their center, to include every item.
 fn compass_reach_for(items: &[Item]) -> f32 {
     bounding_box_of(items.iter().map(Item::position))
-        .map(|bbox| bbox.radius().max(DEFAULT_COMPASS_REACH))
+        .map(|bbox| bbox.reach().max(DEFAULT_COMPASS_REACH))
         .unwrap_or(DEFAULT_COMPASS_REACH)
 }
 
@@ -376,6 +561,7 @@ fn frame_camera(viewport: (f32, f32), items: &[Item]) -> Camera {
 /// blocking work (Ollama's HTTP requests, file I/O) behind the "Settings"
 /// panel's buttons, so none of it stalls the UI thread. Resolves to `None`
 /// if the thread panicked before producing a value.
+#[cfg(not(target_arch = "wasm32"))]
 fn run_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Option<T>> + Send + 'static {
@@ -384,6 +570,29 @@ fn run_blocking<T: Send + 'static>(
         let _ = tx.send(f());
     });
     async move { rx.await.ok() }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    Some(f())
+}
+
+/// Writes `screenshot` to `path`, replacing it only once complete.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_png(path: &Path, screenshot: &window::Screenshot) -> Result<usize, String> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::write_buffer_with_format(
+        &mut png,
+        &screenshot.rgba,
+        screenshot.size.width,
+        screenshot.size.height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|err| format!("screenshot failed: {err}"))?;
+    write_atomically(path, |file| Ok(file.write_all(png.get_ref())?))
+        .map_err(|err| format!("screenshot failed: {err}"))?;
+    Ok(screenshot.rgba.len())
 }
 
 /// Owns the item data and every piece of interactive state (filters,
@@ -427,6 +636,9 @@ pub struct State {
     pub(super) group_by_property: Option<String>,
     pub(super) property_value_drafts: HashMap<String, HashMap<String, String>>,
     pub(super) property_key_drafts: HashMap<String, String>,
+    /// The settings of numeric properties stay while the property exists, even
+    /// if a value isn't a number for the moment: it may be half-typed.
+    ///
     /// Hidden numeric buckets, identified by the bit patterns of their
     /// own `(low, high)` bounds rather than their index: buckets are
     /// recomputed from the data on every refresh, so an index would
@@ -453,7 +665,26 @@ pub struct State {
     pub(super) hovered_id: Option<ItemId>,
     cached_size_by_scales: Option<(String, HashMap<String, f32>)>,
     pub(super) free_fly_hud: Option<f32>,
-    saved_items_snapshot: Option<Vec<Item>>,
+    /// What `save_path` holds, as of the load or the last finished save.
+    saved_items_snapshot: Option<ItemMap>,
+    /// What the running save is writing, to become `saved_items_snapshot`.
+    /// An edit made meanwhile isn't in it, so it still counts as unsaved.
+    saving_items: Option<ItemMap>,
+    /// Same, for a running export that is overwriting `save_path`.
+    source_export: Option<ItemMap>,
+    /// Blank properties that are real data — see [`blank_properties`].
+    explicit_blanks: HashSet<(ItemId, String)>,
+    /// Problems found while loading the initial items.
+    pub(super) load_report: LoadReport,
+    /// Whether `save_path` still holds data that `load_report` says was
+    /// lost on load. The next save asks first.
+    lossy_source: bool,
+    /// The question currently blocking the window, if any.
+    pub(super) prompt: Option<Prompt>,
+    /// A close waiting for a running save or export to finish.
+    pending_close: Option<window::Id>,
+    /// Set by "Discard", so [`State::exit_items`] leaves the edits out.
+    discarded: bool,
     pub(super) window_base_title: String,
     /// The bulk-edit selection (Ctrl+click, Ctrl+drag) — separate from
     /// `selected_id`/`compare_id`, and like them not part of undo history.
@@ -462,15 +693,27 @@ pub struct State {
     /// An in-progress Ctrl+drag box-select, as viewport-space
     /// `(start, current)` corners.
     pub(super) box_select_drag: Option<((f32, f32), (f32, f32))>,
-    undo_stack: Vec<Vec<Item>>,
-    redo_stack: Vec<Vec<Item>>,
+    undo_stack: Vec<Step>,
+    redo_stack: Vec<Step>,
+    /// What the message being handled did to the view settings along with
+    /// the items, for [`State::finish_change`] to add to its undo step.
+    view_edit: ViewEdit,
+    dropped_settings: Vec<KeySettings>,
     /// Set by undo/redo so [`State::finish_change`] doesn't record their
     /// own item-list swap as a fresh edit (which would push the pre-undo
     /// state straight back and wipe the redo stack).
     history_jumped: bool,
+    /// The field the latest undo step belongs to, while typing in it
+    /// continues that step instead of adding one per keystroke.
+    field_edit: Option<FieldEdit>,
 
     pub(super) axis_labels: AxisLabels,
     pub(super) region_labels: RegionLabels,
+    /// The labels this session was configured with. Only changed ones are
+    /// remembered.
+    configured_labels: (AxisLabels, RegionLabels),
+    /// What is remembered between sessions; `None` if nothing is.
+    pub(super) view_store: Option<ViewStore>,
     pub(super) show_axis_labels_panel: bool,
     /// Whether the Inspector shows the editor rather than the read-only
     /// summary — only ever set by its "Edit" button, and reset whenever
@@ -485,10 +728,15 @@ pub struct State {
 
     pub(super) settings: SettingsForm,
     pub(super) generation_status: GenerationStatus,
+    /// How many items the last generation returned in an unusable shape.
+    pub(super) generation_skipped: usize,
     /// Id of the in-flight generation request, if any. "Cancel" can't
     /// stop the blocking request already running; it clears this, so the
     /// result is dropped when it eventually arrives.
     pub(super) generation_request: Option<u64>,
+    /// Whether that request's result replaces the items: the checkbox as it
+    /// was when "Generate" was pressed.
+    generation_replaces: bool,
     pub(super) suggest_property_key: String,
     pub(super) suggestion_status: GenerationStatus,
     /// Same as `generation_request`, for "Suggest values". The property
@@ -504,8 +752,15 @@ pub struct State {
     pub(super) export_status: SaveStatus,
     pub(super) import_path_draft: String,
     pub(super) import_status: SaveStatus,
+    /// Problems found in the last imported file.
+    pub(super) import_report: LoadReport,
     pub(super) screenshot_path_draft: String,
     pub(super) screenshot_status: SaveStatus,
+    /// Whether a screenshot is being written, which closing waits for.
+    writing_screenshot: bool,
+    /// Whether there is a disk to save to, export to and import from. Not in
+    /// a browser.
+    pub(super) files_available: bool,
 
     pub(super) bookmarks: Vec<CameraBookmark>,
     pub(super) bookmark_name_draft: String,
@@ -549,30 +804,67 @@ pub(super) struct Derived {
     pub(super) size_by_scales: Option<HashMap<String, f32>>,
 }
 
+/// One text or number field of one item, as edited in the Inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FieldEdit {
+    pub(super) item: ItemId,
+    pub(super) field: ItemField,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ItemField {
+    Name,
+    Tag,
+    Property(String),
+    Position(usize),
+}
+
+/// A question that has to be answered before anything else is edited.
+pub(super) enum Prompt {
+    /// The initial file didn't load as written (information only).
+    LoadIssues,
+    /// Saving would replace a file that didn't load as written.
+    LossySave,
+    /// The window is closing with unsaved changes.
+    UnsavedChanges(window::Id),
+    /// "Export visible" would replace an existing file.
+    OverwriteExport { path: PathBuf, is_source: bool },
+    /// "Save Screenshot" would replace an existing file. The picture is
+    /// already taken, so this question isn't in it.
+    OverwriteScreenshot {
+        path: PathBuf,
+        screenshot: window::Screenshot,
+    },
+}
+
 /// What [`State::finish_change`] compares against to decide whether the
 /// handled message edited the items (an undo step) or hid a region (a
 /// camera reframe).
 pub(super) struct ChangeBaseline {
     items: Vec<Item>,
+    explicit_blanks: HashSet<(ItemId, String)>,
     filter: RegionFilter,
 }
 
 fn ray_sphere_hit(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Option<f32> {
-    let offset = origin - center;
-    let b = offset.dot(direction);
-    let c = offset.length_squared() - radius * radius;
-    let discriminant = b * b - c;
+    // From the closest point on the ray rather than the usual quadratic
+    // formula, and in f64: far away, the radius is lost in rounding otherwise.
+    let offset = origin.as_dvec3() - center.as_dvec3();
+    let direction = direction.as_dvec3().normalize_or_zero();
+    let closest = -offset.dot(direction);
+    let miss_squared = (offset + direction * closest).length_squared();
+    let discriminant = f64::from(radius).powi(2) - miss_squared;
 
     if discriminant < 0.0 {
         return None;
     }
 
-    let t = -b - discriminant.sqrt();
+    let t = closest - discriminant.sqrt();
     if t >= 0.0 {
-        return Some(t);
+        return Some(t as f32);
     }
-    let t_far = -b + discriminant.sqrt();
-    (t_far >= 0.0).then_some(t_far)
+    let t_far = closest + discriminant.sqrt();
+    (t_far >= 0.0).then_some(t_far as f32)
 }
 
 /// Draft values for the "Settings" panel's graph-generation form,
@@ -630,10 +922,19 @@ pub(super) const MAX_BOOKMARKS: usize = 9;
 /// — other camera parameters (aspect ratio, field of view, clip planes)
 /// describe the *viewport*, not "a place worth looking at again", so
 /// jumping to a bookmark leaves them at whatever the camera already has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct CameraBookmark {
     pub(super) name: String,
+    #[serde(with = "view_settings::vec3")]
     position: Vec3,
+    #[serde(with = "view_settings::vec3")]
     target: Vec3,
+}
+
+impl CameraBookmark {
+    pub(super) fn is_finite(&self) -> bool {
+        self.position.is_finite() && self.target.is_finite()
+    }
 }
 
 /// The most filter presets [`State::save_filter_preset`] will hold at
@@ -664,13 +965,14 @@ pub(super) const MAX_FILTER_PRESETS: usize = 20;
 /// property's own bucketing had drifted since this preset was saved
 /// (see `hidden_numeric_buckets`'s own doc comment on why a bucket's
 /// bounds, not its position, are its stable identity).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct FilterPreset {
     pub(super) name: String,
     filter: RegionFilter,
     hidden_tags: HashSet<String>,
     hidden_property_values: HashMap<String, HashSet<String>>,
     hidden_numeric_buckets: HashMap<String, HashSet<(u64, u64)>>,
-    numeric_bucket_counts: HashMap<String, usize>,
+    pub(super) numeric_bucket_counts: HashMap<String, usize>,
     search_query: String,
     color_by_property: Option<String>,
     size_by_property: Option<String>,
@@ -841,7 +1143,7 @@ const DEFAULT_GRADIENT_CONTRAST: f32 = 1.0;
 /// so a property nobody's customized costs nothing beyond its key not
 /// being in the map, the same sparse-entries convention `custom_colors`
 /// and `numeric_bucket_counts` already use.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct GradientStyle {
     pub(super) low: [f32; 3],
     pub(super) high: [f32; 3],
@@ -1054,6 +1356,8 @@ pub(super) struct BulkEditForm {
     pub(super) tag: String,
     pub(super) property_key: String,
     pub(super) property_value: String,
+    /// Why the last "Move" didn't move anything, if it didn't.
+    pub(super) move_error: Option<&'static str>,
 }
 
 impl Default for BulkEditForm {
@@ -1065,6 +1369,7 @@ impl Default for BulkEditForm {
             tag: String::new(),
             property_key: String::new(),
             property_value: String::new(),
+            move_error: None,
         }
     }
 }
@@ -1078,9 +1383,15 @@ impl State {
         window_title: &str,
         viewport: (f32, f32),
     ) -> Self {
+        let saved_items_snapshot = render_config.save_path.is_some().then(|| items.clone());
+        let explicit_blanks = blank_properties(items.iter()).collect();
         let mut items: Vec<Item> = items.iter().cloned().collect();
         backfill_property_keys(&mut items);
-        let saved_items_snapshot = render_config.save_path.is_some().then(|| items.clone());
+        let load_report = render_config.load_report;
+        let configured_labels = (
+            render_config.axis_labels.clone(),
+            render_config.region_labels.clone(),
+        );
         let camera = frame_camera(viewport, &items);
         let compass_reach = compass_reach_for(&items);
 
@@ -1121,15 +1432,28 @@ impl State {
             cached_size_by_scales: None,
             free_fly_hud: None,
             saved_items_snapshot,
+            saving_items: None,
+            source_export: None,
+            explicit_blanks,
+            lossy_source: !load_report.is_empty(),
+            prompt: (!load_report.is_empty()).then_some(Prompt::LoadIssues),
+            load_report,
+            pending_close: None,
+            discarded: false,
             window_base_title: window_title.to_owned(),
             multi_selected: HashSet::new(),
             multi_select_anchor: None,
             box_select_drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            view_edit: ViewEdit::None,
+            dropped_settings: Vec::new(),
             history_jumped: false,
+            field_edit: None,
             axis_labels: render_config.axis_labels,
             region_labels: render_config.region_labels,
+            configured_labels,
+            view_store: render_config.view_settings_path.map(ViewStore::open),
             show_axis_labels_panel: false,
             editing_selected: false,
             new_item_form: NewItemForm::default(),
@@ -1137,7 +1461,9 @@ impl State {
             bulk_edit_form: BulkEditForm::default(),
             settings: SettingsForm::default(),
             generation_status: GenerationStatus::Idle,
+            generation_skipped: 0,
             generation_request: None,
+            generation_replaces: false,
             suggest_property_key: String::new(),
             suggestion_status: GenerationStatus::Idle,
             suggestion_request: None,
@@ -1148,16 +1474,79 @@ impl State {
             export_status: SaveStatus::Idle,
             import_path_draft: String::new(),
             import_status: SaveStatus::Idle,
+            import_report: LoadReport::default(),
             screenshot_path_draft: String::new(),
             screenshot_status: SaveStatus::Idle,
+            writing_screenshot: false,
+            files_available: cfg!(not(target_arch = "wasm32")),
             bookmarks: Vec::new(),
             bookmark_name_draft: String::new(),
             filter_presets: Vec::new(),
             filter_preset_name_draft: String::new(),
             camera_transition: None,
         };
+        state.apply_view_settings();
         state.refresh();
+        let settings = state.view_settings();
+        if let Some(store) = &mut state.view_store {
+            store.set_baseline(settings);
+        }
         state
+    }
+
+    /// Puts what was remembered from earlier sessions into effect.
+    fn apply_view_settings(&mut self) {
+        let Some(store) = &self.view_store else {
+            return;
+        };
+        let settings = store.settings().clone();
+        self.bookmarks = settings.bookmarks;
+        self.filter_presets = settings.filter_presets;
+        self.custom_colors = settings.tag_colors;
+        self.property_value_colors = settings.property_value_colors;
+        self.gradient_styles = settings.gradient_styles;
+        if let Some(labels) = settings.axis_labels {
+            self.axis_labels = labels;
+        }
+        if let Some(labels) = settings.region_labels {
+            self.region_labels = labels;
+        }
+    }
+
+    /// Everything to remember for the next session, as it is now.
+    fn view_settings(&self) -> ViewSettings {
+        let (axis_labels, region_labels) = &self.configured_labels;
+        ViewSettings {
+            bookmarks: self.bookmarks.clone(),
+            filter_presets: self.filter_presets.clone(),
+            tag_colors: self.custom_colors.clone(),
+            property_value_colors: self
+                .property_value_colors
+                .iter()
+                .filter(|(_, colors)| !colors.is_empty())
+                .map(|(key, colors)| (key.clone(), colors.clone()))
+                .collect(),
+            gradient_styles: self.gradient_styles.clone(),
+            axis_labels: (self.axis_labels != *axis_labels).then(|| self.axis_labels.clone()),
+            region_labels: (self.region_labels != *region_labels)
+                .then(|| self.region_labels.clone()),
+        }
+    }
+
+    /// Notes any change to what is remembered between sessions.
+    pub(super) fn track_view_settings(&mut self) {
+        if self.view_store.is_some() {
+            let settings = self.view_settings();
+            if let Some(store) = &mut self.view_store {
+                store.update(settings);
+            }
+        }
+    }
+
+    pub(super) fn save_view_settings(&mut self) {
+        if let Some(store) = &mut self.view_store {
+            store.save();
+        }
     }
 
     /// Tracks a new viewport size (logical pixels), keeping the camera's
@@ -1171,9 +1560,96 @@ impl State {
     }
 
     /// A fresh, independent snapshot of the current items as an
-    /// [`ItemMap`] — what [`crate::renderer::run`] returns on exit.
+    /// [`ItemMap`], without the blank properties that only
+    /// `backfill_property_keys` added.
     pub fn item_map(&self) -> ItemMap {
-        self.items.iter().cloned().collect()
+        self.without_backfill(self.items.iter())
+    }
+
+    fn without_backfill<'a>(&self, items: impl Iterator<Item = &'a Item>) -> ItemMap {
+        items
+            .cloned()
+            .map(|mut item| {
+                let id = item.id().clone();
+                item.properties_mut().retain(|key, value| {
+                    !value.is_empty() || self.explicit_blanks.contains(&(id.clone(), key.clone()))
+                });
+                item
+            })
+            .collect()
+    }
+
+    /// What [`crate::renderer::run`] returns: the current items, or the
+    /// last saved ones if the user chose to discard the changes since.
+    pub(super) fn exit_items(&self) -> ItemMap {
+        match &self.saved_items_snapshot {
+            Some(saved) if self.discarded => saved.clone(),
+            _ => self.item_map(),
+        }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.saved_items_snapshot
+            .as_ref()
+            .is_some_and(|saved| *saved != self.item_map())
+    }
+
+    /// Handles a request to close window `id`: returns it if it can close
+    /// now. Otherwise the close waits for a running save, export or
+    /// screenshot (see [`State::resume_close`]), or for the user to answer a
+    /// prompt.
+    pub(super) fn request_close(&mut self, id: window::Id) -> Option<window::Id> {
+        if matches!(self.save_status, SaveStatus::InProgress)
+            || matches!(self.export_status, SaveStatus::InProgress)
+            || self.writing_screenshot
+        {
+            self.pending_close = Some(id);
+            return None;
+        }
+        if !self.discarded && self.has_unsaved_changes() {
+            self.prompt = Some(Prompt::UnsavedChanges(id));
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Retries a close that was waiting for a save, export or screenshot.
+    pub(super) fn resume_close(&mut self) -> Option<window::Id> {
+        let id = self.pending_close.take()?;
+        self.request_close(id)
+    }
+
+    /// The prompt's "go ahead" button.
+    pub(super) fn confirm_prompt(&mut self) -> Task<Message> {
+        match self.prompt.take() {
+            Some(Prompt::LossySave) => self.start_save(),
+            Some(Prompt::UnsavedChanges(id)) => {
+                self.pending_close = Some(id);
+                self.start_save()
+            }
+            Some(Prompt::OverwriteExport { path, is_source }) => self.start_export(path, is_source),
+            Some(Prompt::OverwriteScreenshot { path, screenshot }) => {
+                self.write_screenshot(path, screenshot)
+            }
+            Some(Prompt::LoadIssues) | None => Task::none(),
+        }
+    }
+
+    /// The unsaved-changes prompt's "Discard": the window to close, if it
+    /// doesn't have to wait for a screenshot.
+    pub(super) fn discard_changes(&mut self) -> Option<window::Id> {
+        match self.prompt.take() {
+            Some(Prompt::UnsavedChanges(id)) => {
+                self.discarded = true;
+                self.request_close(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether saving would replace a file that didn't load as written.
+    pub(super) fn is_source_lossy(&self) -> bool {
+        self.lossy_source
     }
 
     /// The window title: the configured base title, with a trailing "•"
@@ -1194,15 +1670,38 @@ impl State {
     /// Writes the current items back to `save_path` in the background
     /// (CSV if it ends in `.csv`, otherwise JSON) — "Save"/`Ctrl+S`. A
     /// no-op without a configured save path or while a save is running.
+    /// Asks first if the file didn't load as written.
     pub(super) fn save_to_disk(&mut self) -> Task<Message> {
+        if self.save_path.is_some()
+            && self.lossy_source
+            && !matches!(self.save_status, SaveStatus::InProgress)
+        {
+            self.prompt = Some(Prompt::LossySave);
+            return Task::none();
+        }
+        self.start_save()
+    }
+
+    fn start_save(&mut self) -> Task<Message> {
         let Some(path) = self.save_path.clone() else {
             return Task::none();
         };
+        if !self.files_available {
+            self.save_status = SaveStatus::Error(NO_FILES_MESSAGE.to_owned());
+            return Task::none();
+        }
         if matches!(self.save_status, SaveStatus::InProgress) {
             return Task::none();
         }
+        if self.source_export.is_some() {
+            self.save_status =
+                SaveStatus::Error("an export to this file is still running".to_owned());
+            return Task::none();
+        }
 
+        self.end_field_edit();
         let map = self.item_map();
+        self.saving_items = Some(map.clone());
         log::debug!("saving {} items to {}", map.len(), path.display());
         self.save_status = SaveStatus::InProgress;
         Task::perform(
@@ -1228,21 +1727,25 @@ impl State {
             Ok(count) => {
                 log::debug!("saved {count} items");
                 self.save_status = SaveStatus::Success(count);
-                // The snapshot is of the items as they are *now*, not as
-                // they were when the save started; an edit made while it
-                // ran would show as saved. Same window the original had.
-                self.saved_items_snapshot = Some(self.items.clone());
+                self.saved_items_snapshot = self.saving_items.take();
+                self.lossy_source = false;
             }
             Err(err) => {
                 log::warn!("save failed: {err}");
+                self.saving_items = None;
                 self.save_status = SaveStatus::Error(err);
             }
         }
     }
 
     /// Writes only the currently-visible items to `export_path_draft` in
-    /// the background — "Export visible items...".
+    /// the background — "Export visible items...". Asks first if that
+    /// would replace an existing file.
     pub(super) fn export_visible(&mut self) -> Task<Message> {
+        if !self.files_available {
+            self.export_status = SaveStatus::Error(NO_FILES_MESSAGE.to_owned());
+            return Task::none();
+        }
         let path = self.export_path_draft.trim().to_owned();
         if path.is_empty() {
             self.export_status = SaveStatus::Error("enter a file path first".to_owned());
@@ -1252,18 +1755,38 @@ impl State {
             return Task::none();
         }
 
-        let visible: ItemMap = self
-            .items
-            .iter()
-            .filter(|item| self.is_visible(item))
-            .cloned()
-            .collect();
+        let path = PathBuf::from(path);
+        // An error here means "can't tell", so ask in that case too.
+        if path.try_exists().unwrap_or(true) {
+            let is_source = self
+                .save_path
+                .as_deref()
+                .is_some_and(|source| is_same_file(source, &path));
+            self.prompt = Some(Prompt::OverwriteExport { path, is_source });
+            return Task::none();
+        }
+        self.start_export(path, false)
+    }
 
-        log::debug!("exporting {} visible items to {path}", visible.len());
+    fn start_export(&mut self, path: PathBuf, is_source: bool) -> Task<Message> {
+        if is_source && matches!(self.save_status, SaveStatus::InProgress) {
+            self.export_status =
+                SaveStatus::Error("a save to this file is still running".to_owned());
+            return Task::none();
+        }
+
+        let visible = self.without_backfill(self.items.iter().filter(|item| self.is_visible(item)));
+        self.source_export = is_source.then(|| visible.clone());
+
+        log::debug!(
+            "exporting {} visible items to {}",
+            visible.len(),
+            path.display()
+        );
         self.export_status = SaveStatus::InProgress;
         Task::perform(
             run_blocking(move || {
-                if is_csv_path(Path::new(&path)) {
+                if is_csv_path(&path) {
                     visible.save_to_csv_file(&path)
                 } else {
                     visible.save_to_file(&path)
@@ -1280,6 +1803,14 @@ impl State {
     }
 
     pub(super) fn finish_export(&mut self, result: Result<usize, String>) {
+        // The source now holds just the exported items, so everything
+        // else counts as unsaved.
+        if let Some(exported) = self.source_export.take()
+            && result.is_ok()
+        {
+            self.saved_items_snapshot = Some(exported);
+            self.lossy_source = false;
+        }
         self.export_status = match result {
             Ok(count) => {
                 log::debug!("exported {count} items");
@@ -1294,8 +1825,13 @@ impl State {
 
     /// Loads `import_path_draft` in the background — "Import from...".
     /// Only the load runs off-thread; [`State::finish_import`] merges the
-    /// result by id, as one undoable edit.
+    /// result by id, as one undoable edit. Nothing is imported if that would
+    /// make more items than a file can hold.
     pub(super) fn import_from(&mut self) -> Task<Message> {
+        if !self.files_available {
+            self.import_status = SaveStatus::Error(NO_FILES_MESSAGE.to_owned());
+            return Task::none();
+        }
         let path = self.import_path_draft.trim().to_owned();
         if path.is_empty() {
             self.import_status = SaveStatus::Error("enter a file path first".to_owned());
@@ -1310,9 +1846,9 @@ impl State {
         Task::perform(
             run_blocking(move || {
                 if is_csv_path(Path::new(&path)) {
-                    ItemMap::load_from_csv_file(&path)
+                    ItemMap::load_from_csv_file_with_report(&path)
                 } else {
-                    ItemMap::load_from_file(&path)
+                    ItemMap::load_from_file_with_report(&path)
                 }
                 .map_err(|err| err.to_string())
             }),
@@ -1324,10 +1860,25 @@ impl State {
         )
     }
 
-    pub(super) fn finish_import(&mut self, result: Result<ItemMap, String>) {
+    pub(super) fn finish_import(&mut self, result: Result<(ItemMap, LoadReport), String>) {
+        self.import_report = LoadReport::default();
         match result {
-            Ok(loaded) => {
+            Ok((loaded, report)) => {
                 let count = loaded.len();
+                let existing: HashSet<&ItemId> = self.items.iter().map(Item::id).collect();
+                let added = loaded
+                    .iter()
+                    .filter(|item| !existing.contains(item.id()))
+                    .count();
+                let total = self.items.len() + added;
+                if added > 0 && total > MAX_ITEMS {
+                    self.import_status = SaveStatus::Error(format!(
+                        "nothing imported: that would make {total} items, the limit is {MAX_ITEMS}"
+                    ));
+                    return;
+                }
+                self.import_report = report;
+                self.explicit_blanks.extend(blank_properties(loaded.iter()));
                 merge_items(&mut self.items, &loaded);
                 log::debug!("imported {count} items");
                 self.import_status = SaveStatus::Success(count);
@@ -1352,6 +1903,7 @@ impl State {
         log::debug!("starting generation: host={host:?} model={model:?}");
         let id = self.next_request_id();
         self.generation_request = Some(id);
+        self.generation_replaces = self.settings.replace_existing;
         self.generation_status = GenerationStatus::InProgress;
         Task::perform(
             run_blocking(move || {
@@ -1377,18 +1929,17 @@ impl State {
     /// superseded) while running. Generated `links` name other items in
     /// the same batch; every item's id is assigned first so they can be
     /// resolved, and a name that matches nothing is dropped.
-    pub(super) fn finish_generation(
-        &mut self,
-        id: u64,
-        result: Result<Vec<GeneratedItem>, String>,
-    ) {
+    pub(super) fn finish_generation(&mut self, id: u64, result: Result<GeneratedGraph, String>) {
         if self.generation_request != Some(id) {
             return;
         }
         self.generation_request = None;
 
-        let generated = match result {
-            Ok(generated) => generated,
+        let GeneratedGraph {
+            items: generated,
+            skipped,
+        } = match result {
+            Ok(graph) => graph,
             Err(err) => {
                 log::warn!("generation failed: {err}");
                 self.generation_status = GenerationStatus::Error(err);
@@ -1397,7 +1948,7 @@ impl State {
         };
 
         let count = generated.len();
-        if self.settings.replace_existing {
+        if self.generation_replaces {
             self.items.clear();
             self.selected_id = None;
             self.compare_id = None;
@@ -1442,7 +1993,8 @@ impl State {
         }
         self.items.extend(new_items);
 
-        log::debug!("generation finished: {count} items");
+        log::debug!("generation finished: {count} items, {skipped} skipped");
+        self.generation_skipped = skipped;
         self.generation_status = GenerationStatus::Success(count);
     }
 
@@ -1549,6 +2101,10 @@ impl State {
     /// Captures the window (panels included, as on screen) for "Save
     /// Screenshot"; [`State::save_screenshot`] writes it once it arrives.
     pub(super) fn request_screenshot(&mut self) -> Task<Message> {
+        if !self.files_available {
+            self.screenshot_status = SaveStatus::Error(NO_FILES_MESSAGE.to_owned());
+            return Task::none();
+        }
         if self.screenshot_path_draft.trim().is_empty() {
             self.screenshot_status = SaveStatus::Error("enter a file path first".to_owned());
             return Task::none();
@@ -1562,23 +2118,32 @@ impl State {
             .map(Message::ScreenshotCaptured)
     }
 
-    /// Encodes `screenshot` as a PNG at `screenshot_path_draft`, in the
-    /// background.
+    /// Saves `screenshot` to `screenshot_path_draft`. Asks first if that
+    /// would replace an existing file.
     pub(super) fn save_screenshot(&mut self, screenshot: window::Screenshot) -> Task<Message> {
-        let path = self.screenshot_path_draft.trim().to_owned();
+        let path = PathBuf::from(self.screenshot_path_draft.trim());
+        // An error here means "can't tell", so ask in that case too.
+        if path.try_exists().unwrap_or(true) {
+            if self.prompt.is_some() {
+                // Something else, such as closing the window, asked meanwhile.
+                self.screenshot_status =
+                    SaveStatus::Error("not saved: the file already exists".to_owned());
+            } else {
+                self.screenshot_status = SaveStatus::Idle;
+                self.prompt = Some(Prompt::OverwriteScreenshot { path, screenshot });
+            }
+            return Task::none();
+        }
+        self.write_screenshot(path, screenshot)
+    }
+
+    /// Encodes `screenshot` as a PNG at `path`, in the background.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_screenshot(&mut self, path: PathBuf, screenshot: window::Screenshot) -> Task<Message> {
+        self.screenshot_status = SaveStatus::InProgress;
+        self.writing_screenshot = true;
         Task::perform(
-            run_blocking(move || {
-                image::save_buffer_with_format(
-                    &path,
-                    &screenshot.rgba,
-                    screenshot.size.width,
-                    screenshot.size.height,
-                    image::ColorType::Rgba8,
-                    image::ImageFormat::Png,
-                )
-                .map(|()| screenshot.rgba.len())
-                .map_err(|err| format!("screenshot failed: {err}"))
-            }),
+            run_blocking(move || write_png(&path, &screenshot)),
             |result| {
                 Message::ScreenshotSaved(
                     result
@@ -1588,7 +2153,19 @@ impl State {
         )
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn write_screenshot(
+        &mut self,
+        _path: PathBuf,
+        _screenshot: window::Screenshot,
+    ) -> Task<Message> {
+        Task::done(Message::ScreenshotSaved(Err(
+            "saving screenshots to disk is not available in the browser build".to_owned(),
+        )))
+    }
+
     pub(super) fn finish_screenshot(&mut self, result: Result<usize, String>) {
+        self.writing_screenshot = false;
         self.screenshot_status = match result {
             Ok(bytes) => {
                 log::debug!("saved screenshot ({bytes} bytes)");
@@ -1884,25 +2461,15 @@ impl State {
     /// Smoothly reframes the camera on `positions`' bounding box; returns
     /// `None` (leaving the camera untouched) if `positions` is empty, so
     /// callers can fall back to a wider set instead of framing nothing.
-    /// Only `position`/`target` are eased in — [`Camera::framing`]'s
-    /// `znear`/`zfar` are computed generously enough (`zfar` in
-    /// particular never shrinks below a fixed, large floor) that leaving
-    /// them at whatever the *current* camera already has for the
-    /// duration of the move, only picking up the destination's exact
-    /// values once it lands, isn't visibly different from animating them
-    /// too — and skips having to interpolate a clip-plane pair that's
-    /// otherwise meaningless to blend between two very differently-sized
-    /// framings.
+    /// Only `position`/`target` are eased in; the near clip plane changes at
+    /// once, which isn't visible, and the far one follows the whole scene
+    /// anyway (see [`Camera::set_scene`]).
     fn frame_camera_on(&mut self, positions: impl Iterator<Item = Position>) -> Option<()> {
         let aspect = self.camera.aspect();
         let bbox = bounding_box_of(positions)?;
         let destination = Camera::framing(aspect, bbox);
-        let radius = bbox.radius();
-        let dist = (destination.position() - destination.target()).length();
-        let zfar = (((f64::from(dist) + f64::from(radius) * 2.0).max(10_000.0)) * 1.1)
-            .min(f64::from(f32::MAX)) as f32;
-        let znear = (dist * 1e-4).clamp(1e-3, 0.1);
-        self.camera.set_clip_planes(znear, zfar);
+        self.camera
+            .set_clip_planes(destination.znear(), CameraConfig::default().zfar);
         self.start_camera_transition(destination.position(), destination.target());
         Some(())
     }
@@ -1910,42 +2477,37 @@ impl State {
     /// The item nearest the camera along the ray through pixel `(x, y)`,
     /// restricted to items currently passing the region filter and
     /// tag visibility toggles — picking never selects something
-    /// that isn't actually drawn.
+    /// that isn't actually drawn. If the ray hits none, the item closest to
+    /// the pixel, within [`PICK_DISTANCE_PX`].
     fn pick_item_at(&self, x: f32, y: f32) -> Option<&Item> {
         let viewport = self.viewport;
         let (origin, direction) = self.camera.screen_ray(x, y, viewport);
 
-        self.items
-            .iter()
-            .filter(|item| {
-                item_is_visible(
-                    item,
-                    self.filter,
-                    &self.hidden_tags,
-                    &self.hidden_property_values,
-                    &self.search_query,
-                )
-            })
-            .filter_map(|item| {
-                let center = Vec3::from(item.position().as_array());
-                let size_scale = self
-                    .cached_size_by_scales
-                    .as_ref()
-                    .and_then(|(key, scales)| {
-                        item.properties().get(key).and_then(|v| scales.get(v))
-                    })
-                    .copied()
-                    .unwrap_or(1.0);
-                ray_sphere_hit(
-                    origin,
-                    direction,
-                    center,
-                    PICK_RADIUS * self.cube_scale * size_scale,
-                )
-                .map(|t| (t, item))
-            })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .map(|(_, item)| item)
+        let mut hit: Option<(f32, &Item)> = None;
+        let mut near: Option<(f32, &Item)> = None;
+        for item in self.items.iter().filter(|item| self.is_visible(item)) {
+            let center = Vec3::from(item.position().as_array());
+            let size_scale = self
+                .cached_size_by_scales
+                .as_ref()
+                .and_then(|(key, scales)| item.properties().get(key).and_then(|v| scales.get(v)))
+                .copied()
+                .unwrap_or(1.0);
+            let radius = PICK_RADIUS * self.cube_scale * size_scale;
+            if let Some(t) = ray_sphere_hit(origin, direction, center, radius) {
+                if hit.is_none_or(|(best, _)| t < best) {
+                    hit = Some((t, item));
+                }
+            } else if hit.is_none()
+                && let Some(point) = self.camera.project_to_screen(center, viewport)
+            {
+                let distance = (point.0 - x).hypot(point.1 - y);
+                if distance <= PICK_DISTANCE_PX && near.is_none_or(|(best, _)| distance < best) {
+                    near = Some((distance, item));
+                }
+            }
+        }
+        hit.or(near).map(|(_, item)| item)
     }
 
     /// Handles a click at `(x, y)`: `as_compare` picks the second
@@ -2113,23 +2675,28 @@ impl State {
 
     /// Translates every multi-selected item's position by `(dx, dy, dz)`
     /// at once — "Move" in the "Items" panel's bulk-edit section. A
-    /// no-op with nothing multi-selected.
-    fn bulk_move_selected(&mut self, dx: f32, dy: f32, dz: f32) {
-        if self.multi_selected.is_empty() {
-            return;
+    /// no-op with nothing multi-selected. Returns `false`, having moved
+    /// nothing, if that would take an item out of the range of an `f32`.
+    fn bulk_move_selected(&mut self, dx: f32, dy: f32, dz: f32) -> bool {
+        let moved = |item: &Item| {
+            let Position { x, y, z } = item.position();
+            [x + dx, y + dy, z + dz]
+        };
+        let ids = &self.multi_selected;
+        let mut selected = self.items.iter().filter(|item| ids.contains(item.id()));
+        if !selected.all(|item| moved(item).iter().all(|value| value.is_finite())) {
+            return false;
         }
 
-        let ids = self.multi_selected.clone();
         for item in &mut self.items {
             if ids.contains(item.id()) {
-                let position = item.position_mut();
-                position.x += dx;
-                position.y += dy;
-                position.z += dz;
+                let [x, y, z] = moved(item);
+                *item.position_mut() = Position::new(x, y, z);
             }
         }
 
         log::debug!("bulk-moved {} item(s) by ({dx}, {dy}, {dz})", ids.len());
+        true
     }
 
     /// Reassigns every multi-selected item's tag to `tag` at
@@ -2168,6 +2735,10 @@ impl State {
         }
 
         let ids = self.multi_selected.clone();
+        if value.is_empty() && !self.derived.all_property_keys.contains(key) {
+            self.explicit_blanks
+                .extend(ids.iter().map(|id| (id.clone(), key.to_owned())));
+        }
         for item in &mut self.items {
             if ids.contains(item.id()) {
                 item.properties_mut()
@@ -2268,14 +2839,241 @@ impl State {
     /// every kind of edit (see [`State::delete_selected`]'s doc comment),
     /// not just deletion. A no-op with nothing to undo.
     pub fn undo(&mut self) {
-        if let Some(previous) = step_history(
-            &mut self.undo_stack,
-            &mut self.redo_stack,
-            self.items.clone(),
-        ) {
-            log::debug!("undo: {} -> {} items", self.items.len(), previous.len());
-            self.items = previous;
+        self.step_through_history(true);
+    }
+
+    /// One undo (`back`) or redo.
+    fn step_through_history(&mut self, back: bool) {
+        let stack = if back {
+            &mut self.undo_stack
+        } else {
+            &mut self.redo_stack
+        };
+        let Some(next) = stack.last_mut() else {
+            return;
+        };
+        let edit = std::mem::take(&mut next.edit);
+        let keys = shared_property_keys(&next.items);
+
+        let edit = if back {
+            self.undo_view_edit(edit)
+        } else {
+            self.redo_view_edit(edit)
+        };
+        let dropped = self.drop_missing_keys(&shared_property_keys(&self.items), &keys, &edit);
+        let current = Step {
+            items: std::mem::take(&mut self.items),
+            explicit_blanks: std::mem::take(&mut self.explicit_blanks),
+            edit,
+            dropped,
+        };
+        let (from, to) = if back {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        } else {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        };
+        if let Some(step) = step_history(from, to, current) {
+            log::debug!(
+                "{}: now {} items",
+                if back { "undo" } else { "redo" },
+                step.items.len()
+            );
+            self.items = step.items;
+            self.explicit_blanks = step.explicit_blanks;
+            for settings in step.dropped {
+                self.restore_key_settings(settings);
+            }
             self.history_jumped = true;
+        }
+    }
+
+    fn rename_tag_settings(&mut self, old: String, new: String) -> ViewEdit {
+        ViewEdit::RenameTag {
+            hidden: move_setting(&mut self.hidden_tags, &old, &new),
+            color: move_setting(&mut self.custom_colors, &old, &new),
+            old,
+            new,
+        }
+    }
+
+    fn rename_value_settings(&mut self, key: String, old: String, new: String) -> ViewEdit {
+        let hidden = self.hidden_property_values.entry(key.clone()).or_default();
+        let colors = self.property_value_colors.entry(key.clone()).or_default();
+        ViewEdit::RenameValue {
+            hidden: move_setting(hidden, &old, &new),
+            color: move_setting(colors, &old, &new),
+            key,
+            old,
+            new,
+        }
+    }
+
+    fn rename_key_settings(&mut self, old: String, new: String) -> ViewEdit {
+        self.rename_selected_key(&old, &new);
+        ViewEdit::RenameKey {
+            hidden_values: move_setting(&mut self.hidden_property_values, &old, &new),
+            value_colors: move_setting(&mut self.property_value_colors, &old, &new),
+            hidden_buckets: move_setting(&mut self.hidden_numeric_buckets, &old, &new),
+            bucket_count: move_setting(&mut self.numeric_bucket_counts, &old, &new),
+            gradient: move_setting(&mut self.gradient_styles, &old, &new),
+            old,
+            new,
+        }
+    }
+
+    /// Makes everything that names property `old` name `new` instead.
+    fn rename_selected_key(&mut self, old: &str, new: &str) {
+        for selector in [
+            &mut self.color_by_property,
+            &mut self.size_by_property,
+            &mut self.group_by_property,
+        ] {
+            if selector.as_deref() == Some(old) {
+                *selector = Some(new.to_owned());
+            }
+        }
+        if self.suggest_property_key == old {
+            self.suggest_property_key = new.to_owned();
+        }
+    }
+
+    /// Takes back what `edit` did to the view settings. Returns it for
+    /// [`State::redo_view_edit`].
+    fn undo_view_edit(&mut self, edit: ViewEdit) -> ViewEdit {
+        match edit.clone() {
+            // A removed key's settings are in `Step::dropped`.
+            ViewEdit::None | ViewEdit::RemoveKey(_) => {}
+            ViewEdit::RenameTag {
+                old,
+                new,
+                hidden,
+                color,
+            } => {
+                move_setting_back(&mut self.hidden_tags, &old, &new, hidden);
+                move_setting_back(&mut self.custom_colors, &old, &new, color);
+            }
+            ViewEdit::RenameValue {
+                key,
+                old,
+                new,
+                hidden,
+                color,
+            } => {
+                let hidden_values = self.hidden_property_values.entry(key.clone()).or_default();
+                move_setting_back(hidden_values, &old, &new, hidden);
+                let colors = self.property_value_colors.entry(key).or_default();
+                move_setting_back(colors, &old, &new, color);
+            }
+            ViewEdit::RenameKey {
+                old,
+                new,
+                hidden_values,
+                value_colors,
+                hidden_buckets,
+                bucket_count,
+                gradient,
+            } => {
+                self.rename_selected_key(&new, &old);
+                let (old, new) = (old.as_str(), new.as_str());
+                move_setting_back(&mut self.hidden_property_values, old, new, hidden_values);
+                move_setting_back(&mut self.property_value_colors, old, new, value_colors);
+                move_setting_back(&mut self.hidden_numeric_buckets, old, new, hidden_buckets);
+                move_setting_back(&mut self.numeric_bucket_counts, old, new, bucket_count);
+                move_setting_back(&mut self.gradient_styles, old, new, gradient);
+            }
+        }
+        edit
+    }
+
+    /// Does to the view settings, as they are now, what `edit` did.
+    fn redo_view_edit(&mut self, edit: ViewEdit) -> ViewEdit {
+        match edit {
+            ViewEdit::None | ViewEdit::RemoveKey(_) => edit,
+            ViewEdit::RenameTag { old, new, .. } => self.rename_tag_settings(old, new),
+            ViewEdit::RenameValue { key, old, new, .. } => {
+                self.rename_value_settings(key, old, new)
+            }
+            ViewEdit::RenameKey { old, new, .. } => self.rename_key_settings(old, new),
+        }
+    }
+
+    /// Takes the settings of every key in `before` that isn't in `after`.
+    /// Hidden values and value colors only go if `edit` removes the key, as
+    /// they also outlast the items that have a value.
+    fn drop_missing_keys(
+        &mut self,
+        before: &BTreeSet<String>,
+        after: &BTreeSet<String>,
+        edit: &ViewEdit,
+    ) -> Vec<KeySettings> {
+        before
+            .difference(after)
+            .map(|key| {
+                let removed = matches!(edit, ViewEdit::RemoveKey(removed) if removed == key);
+                self.take_key_settings(key, removed)
+            })
+            .collect()
+    }
+
+    fn take_key_settings(&mut self, key: &str, value_settings: bool) -> KeySettings {
+        let mut deselect = |selector: fn(&mut Self) -> &mut Option<String>| {
+            let selector = selector(self);
+            let selected = selector.as_deref() == Some(key);
+            if selected {
+                *selector = None;
+            }
+            selected
+        };
+        let colored_by = deselect(|state| &mut state.color_by_property);
+        let sized_by = deselect(|state| &mut state.size_by_property);
+        let grouped_by = deselect(|state| &mut state.group_by_property);
+        KeySettings {
+            key: key.to_owned(),
+            hidden_values: value_settings
+                .then(|| self.hidden_property_values.remove(key))
+                .flatten(),
+            value_colors: value_settings
+                .then(|| self.property_value_colors.remove(key))
+                .flatten(),
+            hidden_buckets: self.hidden_numeric_buckets.remove(key),
+            bucket_count: self.numeric_bucket_counts.remove(key),
+            gradient: self.gradient_styles.remove(key),
+            colored_by,
+            sized_by,
+            grouped_by,
+        }
+    }
+
+    /// Puts back what [`State::take_key_settings`] took, except over
+    /// anything set since.
+    fn restore_key_settings(&mut self, settings: KeySettings) {
+        fn restore<V>(map: &mut HashMap<String, V>, key: &str, value: Option<V>) {
+            if let Some(value) = value {
+                map.entry(key.to_owned()).or_insert(value);
+            }
+        }
+        let key = settings.key;
+        restore(
+            &mut self.hidden_property_values,
+            &key,
+            settings.hidden_values,
+        );
+        restore(&mut self.property_value_colors, &key, settings.value_colors);
+        restore(
+            &mut self.hidden_numeric_buckets,
+            &key,
+            settings.hidden_buckets,
+        );
+        restore(&mut self.numeric_bucket_counts, &key, settings.bucket_count);
+        restore(&mut self.gradient_styles, &key, settings.gradient);
+        for (selector, selected) in [
+            (&mut self.color_by_property, settings.colored_by),
+            (&mut self.size_by_property, settings.sized_by),
+            (&mut self.group_by_property, settings.grouped_by),
+        ] {
+            if selected && selector.is_none() {
+                *selector = Some(key.clone());
+            }
         }
     }
 
@@ -2283,15 +3081,7 @@ impl State {
     /// button. A no-op with nothing to redo (including whenever a fresh
     /// edit has happened since the last undo — see `record_undo_step`).
     pub fn redo(&mut self) {
-        if let Some(next) = step_history(
-            &mut self.redo_stack,
-            &mut self.undo_stack,
-            self.items.clone(),
-        ) {
-            log::debug!("redo: {} -> {} items", self.items.len(), next.len());
-            self.items = next;
-            self.history_jumped = true;
-        }
+        self.step_through_history(false);
     }
 
     /// Steps [`State::undo`] `count` times in a row — clicking an entry
@@ -2484,11 +3274,17 @@ impl State {
         lines
     }
 
+    /// Makes the next edit start a new undo step, even in the same field.
+    pub(super) fn end_field_edit(&mut self) {
+        self.field_edit = None;
+    }
+
     /// Snapshot to take before handling a message that may edit items or
     /// filters; hand it back to [`State::finish_change`] afterwards.
     pub(super) fn begin_change(&self) -> ChangeBaseline {
         ChangeBaseline {
             items: self.items.clone(),
+            explicit_blanks: self.explicit_blanks.clone(),
             filter: self.filter,
         }
     }
@@ -2496,21 +3292,46 @@ impl State {
     /// Finishes one handled message: backfills shared property keys,
     /// records an undo step if the items changed (unless undo/redo itself
     /// did the changing), reframes the camera if a region was newly
-    /// hidden, then rebuilds everything derived.
-    pub(super) fn finish_change(&mut self, baseline: ChangeBaseline) {
+    /// hidden, then rebuilds everything derived. `edit` names the field
+    /// the message typed into, if any: consecutive edits to one field
+    /// share an undo step.
+    pub(super) fn finish_change(&mut self, baseline: ChangeBaseline, edit: Option<FieldEdit>) {
         // Property keys are a schema shared by every item: an edit that
         // introduced one (the Inspector's "Add property", an import) is
         // propagated here, inside the same undo step as the edit itself.
         backfill_property_keys(&mut self.items);
 
-        if self.items != baseline.items {
+        let changed = self.items != baseline.items;
+        if changed {
             self.compass_reach = compass_reach_for(&self.items);
+            self.camera
+                .set_scene(bounding_box_of(self.items.iter().map(Item::position)));
         }
-        if !std::mem::take(&mut self.history_jumped) {
+        let view_edit = std::mem::take(&mut self.view_edit);
+        let mut dropped = std::mem::take(&mut self.dropped_settings);
+        if std::mem::take(&mut self.history_jumped) {
+            self.field_edit = None;
+        } else if changed && edit.is_some() && edit == self.field_edit {
+            // Typed back to the original value: nothing left to undo.
+            if self.undo_stack.last().map(|step| &step.items) == Some(&self.items) {
+                self.undo_stack.pop();
+                self.field_edit = None;
+            }
+        } else if changed {
+            self.field_edit = edit;
+            let keys_before = shared_property_keys(&baseline.items);
+            let keys = shared_property_keys(&self.items);
+            dropped.extend(self.drop_missing_keys(&keys_before, &keys, &view_edit));
+            let step = Step {
+                items: baseline.items,
+                explicit_blanks: baseline.explicit_blanks,
+                edit: view_edit,
+                dropped,
+            };
             record_undo_step(
                 &mut self.undo_stack,
                 &mut self.redo_stack,
-                baseline.items,
+                step,
                 &self.items,
             );
         }
@@ -2567,14 +3388,15 @@ impl State {
             })
             .collect();
 
-        // Bucket state for a property that's no longer numeric would
-        // otherwise silently reattach if it became numeric again later.
+        // Bucket state for a property that's gone would otherwise silently
+        // reattach to an unrelated one with the same name later. One that
+        // only isn't numeric keeps it: typing "-5" passes through "-".
         self.hidden_numeric_buckets
-            .retain(|key, _| numeric_property_buckets.contains_key(key));
+            .retain(|key, _| property_value_counts.contains_key(key));
         self.numeric_bucket_counts
-            .retain(|key, _| numeric_property_buckets.contains_key(key));
+            .retain(|key, _| property_value_counts.contains_key(key));
         self.gradient_styles
-            .retain(|key, _| numeric_property_buckets.contains_key(key));
+            .retain(|key, _| property_value_counts.contains_key(key));
 
         // Expands hidden buckets into the per-value hiding every
         // visibility check already reads.
@@ -2590,29 +3412,19 @@ impl State {
             }
         }
 
-        // A selector naming a key that's gone (or, for "Scale boxes by",
-        // stopped being numeric) falls back to its default rather than
-        // showing a choice that no longer means anything.
-        if self
-            .color_by_property
-            .as_ref()
-            .is_some_and(|key| !property_value_counts.contains_key(key))
-        {
-            self.color_by_property = None;
-        }
-        if self
-            .size_by_property
-            .as_ref()
-            .is_some_and(|key| !numeric_property_buckets.contains_key(key))
-        {
-            self.size_by_property = None;
-        }
-        if self
-            .group_by_property
-            .as_ref()
-            .is_some_and(|key| !property_value_counts.contains_key(key))
-        {
-            self.group_by_property = None;
+        // A selector naming a key that's gone falls back to its default
+        // rather than showing a choice that no longer means anything.
+        for selector in [
+            &mut self.color_by_property,
+            &mut self.size_by_property,
+            &mut self.group_by_property,
+        ] {
+            if selector
+                .as_ref()
+                .is_some_and(|key| !property_value_counts.contains_key(key))
+            {
+                *selector = None;
+            }
         }
 
         let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -2633,6 +3445,25 @@ impl State {
             drafts.retain(|value, _| values.contains_key(value));
             true
         });
+
+        // Undoing an item's creation, say, leaves nothing to have selected.
+        if self.selected_id.is_some()
+            || self.compare_id.is_some()
+            || self.multi_select_anchor.is_some()
+            || !self.multi_selected.is_empty()
+        {
+            let ids: HashSet<&ItemId> = self.items.iter().map(Item::id).collect();
+            for selected in [
+                &mut self.selected_id,
+                &mut self.compare_id,
+                &mut self.multi_select_anchor,
+            ] {
+                if selected.as_ref().is_some_and(|id| !ids.contains(id)) {
+                    *selected = None;
+                }
+            }
+            self.multi_selected.retain(|id| ids.contains(id));
+        }
 
         if self.hovered_id.as_ref().is_some_and(|id| {
             !self
@@ -2677,10 +3508,7 @@ impl State {
             .collect();
         all_items_for_links.sort_by(|a, b| a.1.cmp(&b.1));
 
-        let is_dirty = self
-            .saved_items_snapshot
-            .as_ref()
-            .is_some_and(|saved| saved != &self.items);
+        let is_dirty = self.has_unsaved_changes();
 
         let color_by_colors = compute_color_by_colors(
             self.color_by_property.as_deref(),
@@ -2736,8 +3564,9 @@ impl State {
             .collect();
 
         // "Group boxes by": a numeric property groups by bucket (each
-        // value mapped to its bucket's range label, colored along the
-        // same gradient its bucket rows use); a categorical one by exact
+        // value mapped to its bucket's index, as labels needn't be unique,
+        // colored along the same gradient its bucket rows use); a
+        // categorical one by exact
         // value, in the same color "Color boxes by" would give it.
         let group_by_value_buckets: Option<HashMap<String, String>> =
             self.group_by_property.as_ref().and_then(|key| {
@@ -2745,12 +3574,12 @@ impl State {
                 Some(
                     buckets
                         .iter()
-                        .flat_map(|bucket| {
-                            let label = bucket_label(bucket);
+                        .enumerate()
+                        .flat_map(|(index, bucket)| {
                             bucket
                                 .values
                                 .iter()
-                                .map(move |value| (value.clone(), label.clone()))
+                                .map(move |value| (value.clone(), index.to_string()))
                         })
                         .collect(),
                 )
@@ -2761,14 +3590,15 @@ impl State {
                     let style = self.gradient_styles.get(key).copied().unwrap_or_default();
                     buckets
                         .iter()
-                        .map(|bucket| {
+                        .enumerate()
+                        .map(|(index, bucket)| {
                             let t = bucket_gradient_position(buckets, bucket);
                             let color = gradient_color(
                                 apply_contrast(t, style.contrast),
                                 style.low,
                                 style.high,
                             );
-                            (bucket_label(bucket), color)
+                            (index.to_string(), color)
                         })
                         .collect()
                 } else {
@@ -2895,22 +3725,12 @@ impl State {
         for item in &mut self.items {
             item.properties_mut().remove(key);
         }
-        self.hidden_property_values.remove(key);
-        self.property_value_colors.remove(key);
+        self.explicit_blanks.retain(|(_, blank)| blank != key);
         self.property_value_drafts.remove(key);
         self.property_key_drafts.remove(key);
-        self.hidden_numeric_buckets.remove(key);
-        self.numeric_bucket_counts.remove(key);
-        self.gradient_styles.remove(key);
-        for selector in [
-            &mut self.color_by_property,
-            &mut self.size_by_property,
-            &mut self.group_by_property,
-        ] {
-            if selector.as_deref() == Some(key) {
-                *selector = None;
-            }
-        }
+        let settings = self.take_key_settings(key, true);
+        self.dropped_settings.push(settings);
+        self.view_edit = ViewEdit::RemoveKey(key.to_owned());
     }
 
     /// Renames tag `old_name` on every item; its visibility and custom
@@ -2939,12 +3759,7 @@ impl State {
                 *item.tag_mut() = new_name.clone();
             }
         }
-        if self.hidden_tags.remove(old_name) {
-            self.hidden_tags.insert(new_name.clone());
-        }
-        if let Some(color) = self.custom_colors.remove(old_name) {
-            self.custom_colors.insert(new_name, color);
-        }
+        self.view_edit = self.rename_tag_settings(old_name.to_owned(), new_name);
     }
 
     /// Renames one value of property `key` on every item holding it, same
@@ -2975,16 +3790,8 @@ impl State {
                     .insert(key.to_owned(), new_value.clone());
             }
         }
-        if let Some(hidden) = self.hidden_property_values.get_mut(key)
-            && hidden.remove(old_value)
-        {
-            hidden.insert(new_value.clone());
-        }
-        if let Some(colors) = self.property_value_colors.get_mut(key)
-            && let Some(color) = colors.remove(old_value)
-        {
-            colors.insert(new_value, color);
-        }
+        self.view_edit =
+            self.rename_value_settings(key.to_owned(), old_value.to_owned(), new_value);
     }
 
     /// Renames property key `old_key` on every item (values kept), moving
@@ -3013,29 +3820,17 @@ impl State {
                 item.properties_mut().insert(new_key.clone(), value);
             }
         }
-        fn move_key<V>(map: &mut HashMap<String, V>, old_key: &str, new_key: &str) {
-            if let Some(value) = map.remove(old_key) {
-                map.insert(new_key.to_owned(), value);
-            }
+        self.explicit_blanks = std::mem::take(&mut self.explicit_blanks)
+            .into_iter()
+            .map(|(id, key)| {
+                let key = if key == old_key { new_key.clone() } else { key };
+                (id, key)
+            })
+            .collect();
+        if let Some(drafts) = self.property_value_drafts.remove(old_key) {
+            self.property_value_drafts.insert(new_key.clone(), drafts);
         }
-        move_key(&mut self.hidden_property_values, old_key, &new_key);
-        move_key(&mut self.property_value_colors, old_key, &new_key);
-        move_key(&mut self.property_value_drafts, old_key, &new_key);
-        move_key(&mut self.hidden_numeric_buckets, old_key, &new_key);
-        move_key(&mut self.numeric_bucket_counts, old_key, &new_key);
-        move_key(&mut self.gradient_styles, old_key, &new_key);
-        for selector in [
-            &mut self.color_by_property,
-            &mut self.size_by_property,
-            &mut self.group_by_property,
-        ] {
-            if selector.as_deref() == Some(old_key) {
-                *selector = Some(new_key.clone());
-            }
-        }
-        if self.suggest_property_key == old_key {
-            self.suggest_property_key = new_key;
-        }
+        self.view_edit = self.rename_key_settings(old_key.to_owned(), new_key);
     }
 
     /// Shows or hides one numeric bucket of `key`.
@@ -3121,13 +3916,18 @@ impl State {
 
     /// The bulk-edit "Move" button: offsets every multi-selected item,
     /// then resets the offset so a stray second click doesn't move them
-    /// again.
-    pub(super) fn apply_bulk_move(&mut self) {
+    /// again. Returns whether it did; if not, `move_error` says why.
+    pub(super) fn apply_bulk_move(&mut self) -> bool {
         let BulkEditForm { dx, dy, dz, .. } = self.bulk_edit_form;
-        self.bulk_move_selected(dx, dy, dz);
+        if !self.bulk_move_selected(dx, dy, dz) {
+            self.bulk_edit_form.move_error = Some("Not moved: a coordinate would be too large");
+            return false;
+        }
+        self.bulk_edit_form.move_error = None;
         self.bulk_edit_form.dx = 0.0;
         self.bulk_edit_form.dy = 0.0;
         self.bulk_edit_form.dz = 0.0;
+        true
     }
 
     pub(super) fn apply_bulk_tag(&mut self) {
@@ -3159,7 +3959,11 @@ impl State {
             return;
         }
         if let Some(item) = self.selected_item_mut() {
-            item.properties_mut().insert(key, value);
+            let id = item.id().clone();
+            item.properties_mut().insert(key.clone(), value.clone());
+            if value.is_empty() {
+                self.explicit_blanks.insert((id, key));
+            }
             self.new_property_form = NewPropertyForm::default();
         }
     }
@@ -3203,10 +4007,11 @@ impl State {
 
 /// A numeric bucket's display label, e.g. "900 – 1800".
 pub(super) fn bucket_label(bucket: &NumericBucket) -> String {
+    let decimals = ui::decimals_for_step(bucket.high - bucket.low);
     format!(
         "{} – {}",
-        ui::format_range_bound(bucket.low),
-        ui::format_range_bound(bucket.high)
+        ui::format_range_bound(bucket.low, decimals),
+        ui::format_range_bound(bucket.high, decimals)
     )
 }
 
@@ -3643,7 +4448,7 @@ mod tests {
 
     #[test]
     fn undo_history_labels_is_empty_for_an_empty_stack() {
-        assert!(undo_history_labels(&[], &one_item("a")).is_empty());
+        assert!(undo_history_labels::<Vec<Item>>(&[], &one_item("a")).is_empty());
     }
 
     #[test]
@@ -3666,7 +4471,7 @@ mod tests {
 
     #[test]
     fn redo_history_labels_is_empty_for_an_empty_stack() {
-        assert!(redo_history_labels(&[], &one_item("a")).is_empty());
+        assert!(redo_history_labels::<Vec<Item>>(&[], &one_item("a")).is_empty());
     }
 
     #[test]
@@ -3923,6 +4728,209 @@ mod tests {
         );
     }
 
+    /// A state for two items, one of which lacks the other's `role`, saving
+    /// to `path`. Tests finish saves by hand with the result they want, so
+    /// most pass a path where the real write can only fail.
+    fn saving_state(path: &Path, load_report: LoadReport) -> State {
+        let items: ItemMap = [
+            Item::new("a", "Alpha", "Rust", Position::new(0.0, 0.0, 0.0))
+                .with_property("role", "scanner")
+                .with_property("note", ""),
+            Item::new("b", "Beta", "Go", Position::new(1.0, 1.0, 1.0)),
+        ]
+        .into_iter()
+        .collect();
+        let config = RenderConfig {
+            save_path: Some(path.to_owned()),
+            load_report,
+            ..RenderConfig::default()
+        };
+        State::new(&items, config, "test", (800.0, 600.0))
+    }
+
+    /// A report with one problem, from actually loading a damaged file.
+    fn lossy_report() -> LoadReport {
+        let path = std::env::temp_dir().join(format!("dcv_lossy_{}.csv", std::process::id()));
+        std::fs::write(&path, "id,x\na,oops\n").unwrap();
+        let (_, report) = ItemMap::load_from_csv_file_with_report(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        report
+    }
+
+    #[test]
+    fn backfilled_blanks_are_neither_changes_nor_written_out() {
+        let mut state = saving_state(Path::new("no-such-dir/items.json"), LoadReport::default());
+        // The panels do see the shared key on every item...
+        let b = |map: &ItemMap| map.get(&ItemId::from("b")).unwrap().properties().clone();
+        assert!(
+            state
+                .items
+                .iter()
+                .all(|item| item.properties().contains_key("role"))
+        );
+        // ...but the data doesn't, while a blank from the file is kept.
+        assert!(!state.has_unsaved_changes());
+        assert!(b(&state.item_map()).is_empty());
+        let a = state.item_map().get(&ItemId::from("a")).unwrap().clone();
+        assert_eq!(a.properties().get("note").map(String::as_str), Some(""));
+
+        *state.items[0].name_mut() = "Renamed".to_owned();
+        assert!(state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn an_edit_made_during_a_save_still_counts_as_unsaved() {
+        let mut state = saving_state(Path::new("no-such-dir/items.json"), LoadReport::default());
+        *state.items[0].name_mut() = "First".to_owned();
+        let _ = state.save_to_disk();
+        *state.items[0].name_mut() = "Second".to_owned();
+        state.finish_save(Ok(2));
+        assert!(state.has_unsaved_changes());
+
+        let _ = state.save_to_disk();
+        state.finish_save(Ok(2));
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn closing_waits_for_a_running_save_and_asks_about_later_edits() {
+        let id = window::Id::unique();
+        let mut state = saving_state(Path::new("no-such-dir/items.json"), LoadReport::default());
+        assert_eq!(state.request_close(id), Some(id));
+
+        *state.items[0].name_mut() = "First".to_owned();
+        let _ = state.save_to_disk();
+        assert_eq!(state.request_close(id), None);
+        assert!(state.prompt.is_none(), "waiting, not asking");
+        *state.items[0].name_mut() = "Second".to_owned();
+        state.finish_save(Ok(2));
+        assert_eq!(state.resume_close(), None);
+        assert!(matches!(state.prompt, Some(Prompt::UnsavedChanges(_))));
+
+        // A failed save doesn't close the window; a finished one does.
+        let _ = state.confirm_prompt();
+        state.finish_save(Err("disk full".to_owned()));
+        assert_eq!(state.resume_close(), None);
+        assert!(matches!(state.prompt, Some(Prompt::UnsavedChanges(_))));
+        let _ = state.confirm_prompt();
+        state.finish_save(Ok(2));
+        assert_eq!(state.resume_close(), Some(id));
+    }
+
+    #[test]
+    fn discarding_returns_the_last_saved_items() {
+        let id = window::Id::unique();
+        let mut state = saving_state(Path::new("no-such-dir/items.json"), LoadReport::default());
+        *state.items[0].name_mut() = "Renamed".to_owned();
+        assert_eq!(state.request_close(id), None);
+        assert_eq!(state.discard_changes(), Some(id));
+        assert_eq!(Some(state.exit_items()), state.saved_items_snapshot);
+    }
+
+    #[test]
+    fn a_lossy_load_is_only_saved_over_after_confirming() {
+        let mut state = saving_state(Path::new("no-such-dir/items.csv"), lossy_report());
+        assert!(matches!(state.prompt, Some(Prompt::LoadIssues)));
+        let _ = state.confirm_prompt();
+
+        let _ = state.save_to_disk();
+        assert!(matches!(state.prompt, Some(Prompt::LossySave)));
+        assert!(matches!(state.save_status, SaveStatus::Idle));
+
+        let _ = state.confirm_prompt();
+        assert!(matches!(state.save_status, SaveStatus::InProgress));
+        state.finish_save(Ok(2));
+        assert!(!state.is_source_lossy());
+    }
+
+    #[test]
+    fn export_asks_before_replacing_a_file_and_knows_the_source() {
+        let dir = std::env::temp_dir().join(format!("dcv_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("items.json");
+        let other = dir.join("other.json");
+        std::fs::write(&source, "[]").unwrap();
+        std::fs::write(&other, "[]").unwrap();
+        let mut state = saving_state(&source, LoadReport::default());
+
+        state.export_path_draft = "no-such-dir/new.json".to_owned();
+        let _ = state.export_visible();
+        assert!(state.prompt.is_none());
+        state.finish_export(Ok(2));
+
+        state.export_path_draft = other.display().to_string();
+        let _ = state.export_visible();
+        assert!(matches!(
+            state.prompt,
+            Some(Prompt::OverwriteExport {
+                is_source: false,
+                ..
+            })
+        ));
+
+        // The source under another spelling, with one item filtered out.
+        state.hidden_tags.insert("Go".to_owned());
+        state.export_path_draft = dir.join(".").join("items.json").display().to_string();
+        let _ = state.export_visible();
+        assert!(matches!(
+            state.prompt,
+            Some(Prompt::OverwriteExport {
+                is_source: true,
+                ..
+            })
+        ));
+        let _ = state.confirm_prompt();
+        state.finish_export(Ok(1));
+        for _ in 0..500 {
+            if ItemMap::load_from_file(&source).is_ok_and(|map| map.len() == 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ItemMap::load_from_file(&source).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            state.has_unsaved_changes(),
+            "the hidden item is no longer in the source"
+        );
+    }
+
+    #[test]
+    fn a_screenshot_asks_before_replacing_a_file() {
+        let dir = std::env::temp_dir().join(format!("dcv_screenshot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("shot.png");
+        std::fs::write(&existing, "original").unwrap();
+        let picture = || window::Screenshot::new(vec![0u8; 4], iced::Size::new(1, 1), 1.0);
+        let mut state = saving_state(Path::new("no-such-dir/items.json"), LoadReport::default());
+
+        state.screenshot_path_draft = "no-such-dir/new.png".to_owned();
+        let _ = state.save_screenshot(picture());
+        assert!(state.prompt.is_none());
+        assert!(matches!(state.screenshot_status, SaveStatus::InProgress));
+
+        state.screenshot_path_draft = existing.display().to_string();
+        let _ = state.save_screenshot(picture());
+        assert!(matches!(
+            &state.prompt,
+            Some(Prompt::OverwriteScreenshot { path, .. }) if *path == existing
+        ));
+        // Cancelling only clears the prompt, so nothing may look busy.
+        assert!(matches!(state.screenshot_status, SaveStatus::Idle));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+
+        let _ = state.confirm_prompt();
+        assert!(state.prompt.is_none());
+        assert!(matches!(state.screenshot_status, SaveStatus::InProgress));
+
+        // A question that is already open isn't replaced by this one.
+        state.prompt = Some(Prompt::UnsavedChanges(window::Id::unique()));
+        let _ = state.save_screenshot(picture());
+        assert!(matches!(state.prompt, Some(Prompt::UnsavedChanges(_))));
+        assert!(matches!(state.screenshot_status, SaveStatus::Error(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn merge_items_overwrites_an_existing_id_in_place() {
         let mut items = vec![
@@ -3959,6 +4967,61 @@ mod tests {
 
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|item| item.id() == &ItemId::from("c")));
+    }
+
+    /// The plain way to merge, whose results `merge_items` must keep.
+    fn merge_items_one_by_one(items: &mut Vec<Item>, loaded: &ItemMap) {
+        for item in loaded.iter() {
+            match items.iter_mut().find(|existing| existing.id() == item.id()) {
+                Some(existing) => *existing = item.clone(),
+                None => items.push(item.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn merge_items_equals_merging_one_by_one() {
+        // xorshift, so that a failure is repeatable.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for round in 0..500 {
+            let ids = 1 + random(40);
+            let mut item = |name: String| {
+                let id = random(ids).to_string();
+                Item::new(id, name, "T", Position::new(random(9) as f32, 0.0, 0.0))
+            };
+            // Ids repeat within `items` too: only the first one is overwritten.
+            let mut items: Vec<Item> = (0..round % 30).map(|n| item(format!("old {n}"))).collect();
+            let mut loaded = ItemMap::new();
+            for n in 0..round % 23 {
+                loaded.push(item(format!("new {n}")));
+            }
+            let mut expected = items.clone();
+            merge_items_one_by_one(&mut expected, &loaded);
+            merge_items(&mut items, &loaded);
+            assert_eq!(items, expected, "round {round}");
+        }
+    }
+
+    #[test]
+    fn merging_the_largest_map_is_quick() {
+        let item = |n: u32| Item::new(format!("item-{n}"), "", "T", Position::new(0.0, 0.0, 0.0));
+        let mut items: Vec<Item> = (0..100_000).map(item).collect();
+        let mut loaded = ItemMap::new();
+        for n in 50_000..150_000 {
+            loaded.push(item(n));
+        }
+
+        // Takes a fraction of a second, but minutes if every pair is compared.
+        let started = Instant::now();
+        merge_items(&mut items, &loaded);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(items.len(), 150_000);
     }
 
     #[test]
@@ -4032,5 +5095,57 @@ mod tests {
     fn numeric_buckets_for_returns_none_when_range_overflows_f64() {
         let values = BTreeMap::from([("-1e308".to_owned(), 1), ("1e308".to_owned(), 1)]);
         assert!(numeric_buckets_for(&values, 5).is_none());
+    }
+
+    #[test]
+    fn ray_sphere_hit_is_exact_far_away() {
+        for distance in [1e2, 1e4, 1e6, 1e7] {
+            let origin = Vec3::new(0.0, 0.0, distance);
+            let hit = |x: f32| ray_sphere_hit(origin, -Vec3::Z, Vec3::new(x, 0.0, 0.0), 0.6);
+            assert!(hit(0.5).is_some(), "missed at {distance}");
+            assert!(hit(0.7).is_none(), "hit at {distance}");
+        }
+    }
+
+    #[test]
+    fn compass_reach_covers_data_away_from_the_origin() {
+        let items = [100.0, 109.0].map(|x| Item::new("i", "i", "T", Position::new(x, 0.0, 50.0)));
+        assert!(compass_reach_for(&items) >= Vec3::new(109.0, 0.0, 50.0).length());
+    }
+
+    #[test]
+    fn fresh_item_id_skips_ids_that_only_a_link_still_names() {
+        let mut item = Item::new("a", "a", "T", Position::new(0.0, 0.0, 0.0));
+        item.links_mut().push(ItemId::from("added-1"));
+        let mut ordinal = 1;
+        assert_eq!(fresh_item_id(&[item], &mut ordinal, "added"), "added-2");
+    }
+
+    #[test]
+    fn moving_a_setting_back_keeps_what_changed_since() {
+        let mut colors: HashMap<String, u8> = [("a".to_owned(), 1), ("b".to_owned(), 2)].into();
+        let before = colors.clone();
+        let moved = move_setting(&mut colors, "a", "b");
+        assert_eq!(colors, [("b".to_owned(), 1)].into());
+        let mut unchanged = colors.clone();
+        move_setting_back(&mut unchanged, "a", "b", moved.clone());
+        assert_eq!(unchanged, before);
+        colors.insert("b".to_owned(), 9);
+        move_setting_back(&mut colors, "a", "b", moved);
+        assert_eq!(colors, [("a".to_owned(), 9), ("b".to_owned(), 2)].into());
+    }
+
+    #[test]
+    fn a_screenshot_is_written_whole() {
+        let path = std::env::temp_dir().join(format!("dcv_shot_{}.png", std::process::id()));
+        let pixels: Vec<u8> = (0..4 * 3 * 2).collect();
+        let screenshot = window::Screenshot::new(pixels.clone(), iced::Size::new(3, 2), 1.0);
+        std::fs::write(&path, "previous").unwrap();
+        write_png(&path, &screenshot).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let image = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!((image.width(), image.height()), (3, 2));
+        assert_eq!(image.into_raw(), pixels);
     }
 }

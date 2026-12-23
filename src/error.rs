@@ -3,13 +3,15 @@
 
 use thiserror::Error;
 
+use crate::model::{MAX_FILE_BYTES, MAX_ITEMS};
+
 /// Errors from saving or loading an [`ItemMap`](crate::model::ItemMap).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ItemMapError {
     /// The underlying file couldn't be read or written.
-    #[error("failed to read or write the item map file")]
-    Io(#[from] std::io::Error),
+    #[error("failed to read or write the file: {0}")]
+    Io(std::io::Error),
 
     /// The item map couldn't be serialized to JSON.
     #[error("failed to serialize the item map: {0}")]
@@ -35,13 +37,23 @@ pub enum ItemMapError {
     #[error("CSV file is missing a required \"{0}\" column")]
     CsvMissingColumn(&'static str),
 
-    /// The file exceeded the sanity size cap, so it wasn't parsed.
-    #[error("item map file too large ({0} bytes)")]
+    /// The file exceeds the sanity size cap, so it wasn't parsed, or would
+    /// exceed it, so it wasn't written.
+    #[error("the item map is too large for one file: {0} bytes, the limit is {MAX_FILE_BYTES}")]
     TooLarge(u64),
 
-    /// The parsed file held more items than the sanity cap allows.
-    #[error("item map file holds too many items ({0})")]
+    /// The file holds more items than the sanity cap allows, or would, so
+    /// it wasn't written.
+    #[error("too many items for one file: {0}, the limit is {MAX_ITEMS}")]
     TooManyItems(usize),
+}
+
+// Not `#[from]`, which would also make it the error's `source`: the message
+// already includes the reason, like those of the other variants.
+impl From<std::io::Error> for ItemMapError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 /// Errors from initializing or running the GPU renderer.

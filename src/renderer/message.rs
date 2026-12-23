@@ -2,13 +2,13 @@
 //! replacement for the per-frame `*_requested` flags the immediate-mode
 //! overlay used to report back through.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use iced::widget::text_editor;
 use iced::{Point, Size, keyboard, window};
 
-use crate::model::{ItemId, ItemMap};
-use crate::ollama::{GeneratedItem, PropertySuggestion};
+use crate::model::{ItemId, ItemMap, LoadReport};
+use crate::ollama::{GeneratedGraph, PropertySuggestion};
 
 /// One raw input event that reached the 3D viewport (see
 /// `scene::SceneProgram::update`).
@@ -34,13 +34,19 @@ pub enum Message {
     /// One animation frame — only subscribed to while the camera is
     /// moving on its own (a transition, or held free-fly keys).
     Tick(Instant),
+    /// Time to write changed view settings — only subscribed to while
+    /// there are any.
+    SaveViewSettings,
     Ui(UiMessage),
+    /// A shortcut that text fields leave alone was pressed, and whether one
+    /// has the focus.
+    Shortcut(Shortcut, bool),
 
-    GenerationFinished(u64, Result<Vec<GeneratedItem>, String>),
+    GenerationFinished(u64, Result<GeneratedGraph, String>),
     SuggestionFinished(u64, Result<(String, Vec<PropertySuggestion>), String>),
     SaveFinished(Result<usize, String>),
     ExportFinished(Result<usize, String>),
-    ImportFinished(Result<ItemMap, String>),
+    ImportFinished(Result<(ItemMap, LoadReport), String>),
     ScreenshotCaptured(window::Screenshot),
     ScreenshotSaved(Result<usize, String>),
 }
@@ -49,6 +55,14 @@ impl From<UiMessage> for Message {
     fn from(message: UiMessage) -> Self {
         Message::Ui(message)
     }
+}
+
+/// A shortcut to skip while typing. Text fields keep the keys they use to
+/// themselves, but not these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    CycleSelection { forward: bool },
+    Duplicate,
 }
 
 /// The floating panels, each collapsible from its header.
@@ -143,6 +157,7 @@ impl std::fmt::Display for KeyChoice {
 
 #[derive(Clone, Debug)]
 pub enum UiMessage {
+    DismissViewNotice,
     TogglePanel(Panel),
     ToggleSection(String),
     ToggleHelp,
@@ -250,4 +265,9 @@ pub enum UiMessage {
 
     // Minimap
     MinimapClicked(ItemId),
+
+    // The open prompt — see `state::Prompt`
+    PromptConfirm,
+    PromptDiscard,
+    PromptCancel,
 }

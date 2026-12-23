@@ -10,7 +10,9 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use iced::keyboard::{self, key};
 use iced::mouse;
@@ -18,17 +20,18 @@ use iced::widget::{shader, stack};
 use iced::{Element, Event, Length, Point, Size, Subscription, Task, Theme, event, window};
 
 use crate::error::RendererError;
-use crate::model::{ItemMap, RegionFilter};
+use crate::model::{ItemId, ItemMap, Position, RegionFilter};
 
 use super::config::RenderConfig;
 use super::geometry::{DEFAULT_GRADIENT_HIGH, DEFAULT_GRADIENT_LOW};
 use super::message::{
-    Axis, ColorTarget, Message, NumField, PropertyRole, Region, SceneInput, UiMessage,
+    Axis, ColorTarget, Message, NumField, PropertyRole, Region, SceneInput, Shortcut, UiMessage,
 };
 use super::overlay;
 use super::scene::SceneProgram;
-use super::state::{MAX_CUBE_SCALE, MIN_CUBE_SCALE, State};
-use super::ui::{self, UiState};
+use super::state::{FieldEdit, ItemField, MAX_CUBE_SCALE, MIN_CUBE_SCALE, State};
+use super::ui::{self, UiState, parse_number};
+use super::view_settings::ViewStore;
 
 /// Degrees the camera turns per pixel of mouse motion — shared by orbit
 /// drag and free-fly look so switching modes doesn't change feel.
@@ -47,6 +50,10 @@ const FLY_SPEED_SCROLL_FACTOR: f32 = 1.1;
 
 /// Pixel-delta scroll (touchpads) per "line" of line-delta scroll.
 const SCROLL_PIXELS_PER_LINE: f32 = 100.0;
+
+/// How long a changed bookmark, preset, color or label may wait to be
+/// written, so that typing or dragging doesn't write at every step.
+const VIEW_SETTINGS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A left-click that moved the cursor less than this many pixels between
 /// press and release is treated as a pick, not an orbit drag.
@@ -94,7 +101,9 @@ fn initial_dark_mode() -> bool {
 /// itself (e.g. `final_items.save_to_file(path)`) — or, for the common
 /// case of writing back to the file `items` was loaded from, set
 /// [`RenderConfig::save_path`] instead, which also wires up a live
-/// "Save" button and the platform's primary shortcut during the session.
+/// "Save" button and the platform's primary shortcut during the session,
+/// and asks to save, discard or cancel when closing with unsaved changes.
+/// After "discard", the returned items are the last saved ones.
 ///
 /// `render_config` controls clear color and antialiasing; pass
 /// [`RenderConfig::default`] for sane defaults.
@@ -122,15 +131,16 @@ pub fn run(
         )
     };
 
-    iced::application(boot, App::update, App::view)
+    let app = iced::application(boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
-        .default_font(iced::Font::with_name("Segoe UI Variable"))
         .subscription(App::subscription)
         .window_size(window_size)
         .exit_on_close_request(false)
-        .antialiasing(true)
-        .run()
+        .antialiasing(true);
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.default_font(iced::Font::with_name("Segoe UI Variable"));
+    app.run()
         .map_err(|err| RendererError::Windowing(err.to_string()))?;
 
     // Falls back to the original items if the app never booted — there's
@@ -213,6 +223,28 @@ fn fly_input_axes(pressed_keys: &HashSet<key::Code>) -> (f32, f32, f32) {
     (forward, right, up)
 }
 
+/// Whether `code` moves the camera in free-fly mode, going by the key's place
+/// on the keyboard rather than by its letter.
+fn is_movement_key(code: key::Code) -> bool {
+    matches!(
+        code,
+        key::Code::KeyW
+            | key::Code::KeyA
+            | key::Code::KeyS
+            | key::Code::KeyD
+            | key::Code::Space
+            | key::Code::ShiftLeft
+            | key::Code::ShiftRight
+    )
+}
+
+/// Asks whether a text field has the focus before `shortcut` does anything.
+fn unless_typing(shortcut: Shortcut) -> Task<Message> {
+    use iced::advanced::widget::{operate, operation::focusable};
+    operate(focusable::count())
+        .map(move |fields| Message::Shortcut(shortcut, fields.focused.is_some()))
+}
+
 /// Whether a non-Shift modifier (Ctrl, Alt, or Super/Cmd) is held, which
 /// suppresses plain single-key viewport shortcuts like `R`, `F`, or `1`–`9`.
 fn has_shortcut_blocker(modifiers: keyboard::Modifiers) -> bool {
@@ -279,20 +311,13 @@ fn scroll_lines(delta: mouse::ScrollDelta) -> f32 {
     }
 }
 
-/// Parses a numeric field's text, rejecting non-finite values.
-fn parse_number(text: &str) -> Option<f32> {
-    text.trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|value| value.is_finite())
-}
-
 /// Messages that only move the camera, hover, or track input — handled
 /// without the undo snapshot/diff and the derived-data refresh every
 /// other message gets.
 fn is_light(message: &Message) -> bool {
     match message {
         Message::Tick(_)
+        | Message::SaveViewSettings
         | Message::ModifiersChanged(_)
         | Message::WindowResized(_)
         | Message::WindowUnfocused => true,
@@ -310,6 +335,24 @@ fn is_light(message: &Message) -> bool {
     }
 }
 
+/// The item field `message` types into, if it's that kind of message.
+fn field_edit(message: &Message, selected: Option<&ItemId>) -> Option<FieldEdit> {
+    let Message::Ui(message) = message else {
+        return None;
+    };
+    let field = match message {
+        UiMessage::ItemNameChanged(_) => ItemField::Name,
+        UiMessage::ItemTagChanged(_) => ItemField::Tag,
+        UiMessage::ItemPropertyChanged(key, _) => ItemField::Property(key.clone()),
+        UiMessage::NumberEdited(NumField::ItemPosition(axis), _) => ItemField::Position(*axis),
+        _ => return None,
+    };
+    Some(FieldEdit {
+        item: selected?.clone(),
+        field,
+    })
+}
+
 struct App {
     state: State,
     ui: UiState,
@@ -322,12 +365,13 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.state.save_view_settings();
         let mut slot = self
             .exit_slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
-            *slot = Some(self.state.item_map());
+            *slot = Some(self.state.exit_items());
         }
     }
 }
@@ -389,6 +433,16 @@ impl App {
         if self.animating() {
             subscriptions.push(window::frames().map(Message::Tick));
         }
+        if self
+            .state
+            .view_store
+            .as_ref()
+            .is_some_and(ViewStore::is_pending)
+        {
+            subscriptions.push(
+                iced::time::every(VIEW_SETTINGS_SAVE_INTERVAL).map(|_| Message::SaveViewSettings),
+            );
+        }
         Subscription::batch(subscriptions)
     }
 
@@ -426,15 +480,44 @@ impl App {
             return self.handle(message);
         }
         let selected_before = self.state.selected_id.clone();
+        let position_before = self.selected_position();
+        let edit = field_edit(&message, selected_before.as_ref());
+        let typing_number = matches!(message, Message::Ui(UiMessage::NumberEdited(..)));
+        if matches!(message, Message::Ui(_)) && edit.is_none() {
+            self.state.end_field_edit();
+        }
         let baseline = self.state.begin_change();
         let task = self.handle(message);
-        self.state.finish_change(baseline);
-        if self.state.selected_id != selected_before {
-            // Position drafts belong to whichever item was selected.
+        self.state.finish_change(baseline, edit);
+        self.state.track_view_settings();
+        if self.state.selected_id != selected_before
+            || (!typing_number && self.selected_position() != position_before)
+        {
+            // Position drafts belong to whichever item was selected, and to
+            // where it was before an undo, say.
             self.ui
                 .clear_number_drafts(|field| matches!(field, NumField::ItemPosition(_)));
         }
         task
+    }
+
+    fn selected_position(&self) -> Option<Position> {
+        let id = self.state.selected_id.as_ref()?;
+        let item = self.state.items.iter().find(|item| item.id() == id)?;
+        Some(item.position())
+    }
+
+    /// Closes window `id`, if given, handing the items back to [`run`].
+    fn close(&mut self, id: Option<window::Id>) -> Task<Message> {
+        let Some(id) = id else {
+            return Task::none();
+        };
+        self.state.save_view_settings();
+        *self
+            .exit_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.state.exit_items());
+        window::close(id)
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -456,23 +539,43 @@ impl App {
                 if self.input.camera_mode == CameraMode::FreeFly {
                     self.exit_free_fly();
                 }
-                *self
-                    .exit_slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.state.item_map());
-                return window::close(id);
+                let id = self.state.request_close(id);
+                return self.close(id);
             }
             Message::Tick(now) => self.tick(now),
+            Message::SaveViewSettings => self.state.save_view_settings(),
             Message::Ui(message) => return self.handle_ui(message),
             Message::GenerationFinished(id, result) => self.state.finish_generation(id, result),
             Message::SuggestionFinished(id, result) => self.state.finish_suggestion(id, result),
-            Message::SaveFinished(result) => self.state.finish_save(result),
-            Message::ExportFinished(result) => self.state.finish_export(result),
+            Message::SaveFinished(result) => {
+                self.state.finish_save(result);
+                let id = self.state.resume_close();
+                return self.close(id);
+            }
+            Message::ExportFinished(result) => {
+                self.state.finish_export(result);
+                let id = self.state.resume_close();
+                return self.close(id);
+            }
             Message::ImportFinished(result) => self.state.finish_import(result),
             Message::ScreenshotCaptured(screenshot) => {
                 return self.state.save_screenshot(screenshot);
             }
-            Message::ScreenshotSaved(result) => self.state.finish_screenshot(result),
+            Message::ScreenshotSaved(result) => {
+                self.state.finish_screenshot(result);
+                let id = self.state.resume_close();
+                return self.close(id);
+            }
+            Message::Shortcut(shortcut, typing) => {
+                if !typing && self.state.prompt.is_none() {
+                    match shortcut {
+                        Shortcut::CycleSelection { forward } => {
+                            self.state.cycle_selection(forward);
+                        }
+                        Shortcut::Duplicate => self.state.duplicate_selected(),
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -695,13 +798,19 @@ impl App {
     }
 
     fn handle_keyboard(&mut self, event: keyboard::Event) -> Task<Message> {
-        let (physical_key, modifiers, repeat) = match event {
+        // The letter on the key, or on a keyboard without Latin letters the
+        // one that a US keyboard has there.
+        let (physical_key, letter, modifiers, repeat) = match event {
             keyboard::Event::KeyPressed {
+                key,
                 physical_key,
                 modifiers,
                 repeat,
                 ..
-            } => (physical_key, modifiers, repeat),
+            } => {
+                let letter = key.to_latin(physical_key).map(|c| c.to_ascii_lowercase());
+                (physical_key, letter, modifiers, repeat)
+            }
             keyboard::Event::KeyReleased { physical_key, .. } => {
                 if let key::Physical::Code(code) = physical_key {
                     self.input.pressed_keys.remove(&code);
@@ -718,35 +827,50 @@ impl App {
             return Task::none();
         };
 
+        if self.state.prompt.is_some() {
+            if code == key::Code::Escape && !repeat {
+                self.state.prompt = None;
+            }
+            return Task::none();
+        }
+
         if self.input.camera_mode == CameraMode::FreeFly && code == key::Code::Escape && !repeat {
             self.exit_free_fly();
             return Task::none();
         }
 
         if modifiers.command() {
-            match code {
-                key::Code::KeyS if !repeat => return self.state.save_to_disk(),
-                key::Code::KeyZ if modifiers.shift() => self.state.redo(),
-                key::Code::KeyZ => self.state.undo(),
-                key::Code::KeyY => self.state.redo(),
-                key::Code::KeyA if !repeat => self.state.select_all_visible_items(),
-                key::Code::KeyD if !repeat => self.state.duplicate_selected(),
+            match letter {
+                Some('s') if !repeat => return self.state.save_to_disk(),
+                Some('z') if modifiers.shift() => self.state.redo(),
+                Some('z') => self.state.undo(),
+                Some('y') => self.state.redo(),
+                Some('a') if !repeat => self.state.select_all_visible_items(),
+                Some('d') if !repeat => return unless_typing(Shortcut::Duplicate),
                 _ => {}
             }
             return Task::none();
         }
 
         let blocked = has_shortcut_blocker(modifiers);
-        if !blocked && !repeat {
-            match code {
-                key::Code::KeyF => {
+        let flying = self.input.camera_mode == CameraMode::FreeFly && is_movement_key(code);
+        if !blocked && !repeat && !flying {
+            match letter {
+                Some('f') => {
                     self.toggle_camera_mode();
                     return Task::none();
                 }
-                key::Code::KeyR => {
+                Some('r') => {
                     self.state.reset_camera();
                     return Task::none();
                 }
+                Some('h') => {
+                    self.state.toggle_help();
+                    return Task::none();
+                }
+                _ => {}
+            }
+            match code {
                 key::Code::F11 => {
                     self.fullscreen = !self.fullscreen;
                     let mode = if self.fullscreen {
@@ -755,10 +879,6 @@ impl App {
                         window::Mode::Windowed
                     };
                     return window::latest().and_then(move |id| window::set_mode(id, mode));
-                }
-                key::Code::KeyH => {
-                    self.state.toggle_help();
-                    return Task::none();
                 }
                 key::Code::Delete | key::Code::Backspace => {
                     self.state.delete_selected();
@@ -769,8 +889,8 @@ impl App {
                     return Task::none();
                 }
                 key::Code::Tab => {
-                    self.state.cycle_selection(!modifiers.shift());
-                    return Task::none();
+                    let forward = !modifiers.shift();
+                    return unless_typing(Shortcut::CycleSelection { forward });
                 }
                 _ => {}
             }
@@ -780,16 +900,7 @@ impl App {
             }
         }
 
-        if matches!(
-            code,
-            key::Code::KeyW
-                | key::Code::KeyA
-                | key::Code::KeyS
-                | key::Code::KeyD
-                | key::Code::Space
-                | key::Code::ShiftLeft
-                | key::Code::ShiftRight
-        ) {
+        if is_movement_key(code) {
             if self.input.pressed_keys.is_empty() {
                 self.input.last_frame = Instant::now();
             }
@@ -808,6 +919,7 @@ impl App {
             NumField::BulkMove(axis) => {
                 let form = &mut state.bulk_edit_form;
                 *[&mut form.dx, &mut form.dy, &mut form.dz][axis.min(2)] = value;
+                form.move_error = None;
             }
             NumField::ItemPosition(axis) => {
                 if let Some(item) = state.selected_item_mut() {
@@ -819,11 +931,26 @@ impl App {
     }
 
     fn handle_ui(&mut self, message: UiMessage) -> Task<Message> {
+        // A field that had focus when the prompt opened still gets keys.
+        if self.state.prompt.is_some()
+            && !matches!(
+                message,
+                UiMessage::PromptConfirm | UiMessage::PromptDiscard | UiMessage::PromptCancel
+            )
+        {
+            return Task::none();
+        }
         let state = &mut self.state;
         match message {
             UiMessage::TogglePanel(panel) => self.ui.toggle_panel(panel),
             UiMessage::ToggleSection(section) => self.ui.toggle_section(section),
             UiMessage::ToggleHelp => state.toggle_help(),
+            UiMessage::DismissViewNotice => {
+                if let Some(store) = &mut state.view_store {
+                    store.notice = None;
+                    store.error = None;
+                }
+            }
 
             // Search
             UiMessage::SearchChanged(query) => state.search_query = query,
@@ -890,9 +1017,10 @@ impl App {
             }
             UiMessage::BulkSetProperty => state.apply_bulk_property(),
             UiMessage::BulkMove => {
-                state.apply_bulk_move();
-                self.ui
-                    .clear_number_drafts(|field| matches!(field, NumField::BulkMove(_)));
+                let is_offset = |field: &NumField| matches!(field, NumField::BulkMove(_));
+                if self.ui.numbers_readable(is_offset) && state.apply_bulk_move() {
+                    self.ui.clear_number_drafts(is_offset);
+                }
             }
             UiMessage::NumberEdited(field, text) => {
                 if let Some(value) = parse_number(&text) {
@@ -901,14 +1029,22 @@ impl App {
                 self.ui.number_drafts.insert(field, text);
             }
             UiMessage::NumberSubmitted(field) => {
-                self.ui.number_drafts.remove(&field);
+                // An item's position shows again what it is. In a form, text
+                // that isn't a number stays, and keeps the form from being used.
+                if matches!(field, NumField::ItemPosition(_))
+                    || self.ui.numbers_readable(|other| *other == field)
+                {
+                    self.ui.number_drafts.remove(&field);
+                }
             }
             UiMessage::NewItemName(name) => state.new_item_form.name = name,
             UiMessage::NewItemTag(tag) => state.new_item_form.tag = tag,
             UiMessage::AddItem => {
-                state.add_item_from_form();
-                self.ui
-                    .clear_number_drafts(|field| matches!(field, NumField::NewItem(_)));
+                let is_coordinate = |field: &NumField| matches!(field, NumField::NewItem(_));
+                if self.ui.numbers_readable(is_coordinate) {
+                    state.add_item_from_form();
+                    self.ui.clear_number_drafts(is_coordinate);
+                }
             }
 
             // Properties
@@ -1079,6 +1215,14 @@ impl App {
             }
             UiMessage::GotoBookmark(index) => state.goto_bookmark(index),
             UiMessage::RemoveBookmark(index) => state.remove_bookmark(index),
+
+            // Prompt
+            UiMessage::PromptConfirm => return state.confirm_prompt(),
+            UiMessage::PromptDiscard => {
+                let id = state.discard_changes();
+                return self.close(id);
+            }
+            UiMessage::PromptCancel => state.prompt = None,
         }
         Task::none()
     }
@@ -1115,6 +1259,8 @@ fn isolate_region(filter: &mut RegionFilter, region: Region) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::message::KeyChoice;
+    use super::super::state::SaveStatus;
     use super::*;
 
     fn pressed(codes: &[key::Code]) -> HashSet<key::Code> {
@@ -1311,9 +1457,748 @@ mod tests {
         assert!(filter.north_east && filter.south_west);
     }
 
+    fn app_with_selected_item() -> App {
+        let mut items = ItemMap::new();
+        items.push(crate::model::Item::new(
+            "a",
+            "Alpha",
+            "Rust",
+            crate::model::Position::new(0.0, 0.0, 0.0),
+        ));
+        let config = RenderConfig {
+            save_path: Some("no-such-dir/items.json".into()),
+            ..RenderConfig::default()
+        };
+        let slot = Arc::new(Mutex::new(None));
+        let mut app = App::new(&items, config, "test", Size::new(800.0, 600.0), slot);
+        app.state.selected_id = Some(ItemId::from("a"));
+        app
+    }
+
+    fn type_into(app: &mut App, messages: impl IntoIterator<Item = UiMessage>) {
+        for message in messages {
+            let _ = app.update(Message::Ui(message));
+        }
+    }
+
+    fn undo_steps(app: &App) -> usize {
+        app.state.derived.undo_labels.len()
+    }
+
+    #[test]
+    fn consecutive_edits_to_one_field_are_one_undo_step() {
+        let mut app = app_with_selected_item();
+        let name = |text: &str| UiMessage::ItemNameChanged(text.to_owned());
+        let tag = |text: &str| UiMessage::ItemTagChanged(text.to_owned());
+        let x = |text: &str| UiMessage::NumberEdited(NumField::ItemPosition(0), text.to_owned());
+
+        type_into(&mut app, [name("B"), name("Be"), name("Bet")]);
+        assert_eq!(undo_steps(&app), 1);
+        type_into(&mut app, [tag("G"), tag("Go"), x("1"), x("12")]);
+        assert_eq!(undo_steps(&app), 3);
+
+        type_into(&mut app, [UiMessage::Undo, UiMessage::Undo]);
+        assert_eq!(app.state.items[0].tag(), "Rust");
+        assert_eq!(app.state.items[0].name(), "Bet");
+        type_into(&mut app, [UiMessage::Undo]);
+        assert_eq!(app.state.items[0].name(), "Alpha");
+
+        // Typing after an undo is a new step, and drops the redo stack.
+        type_into(&mut app, [name("C"), name("Ca")]);
+        assert_eq!(undo_steps(&app), 1);
+        assert!(app.state.derived.redo_labels.is_empty());
+        // Typing back to the original leaves nothing to undo.
+        type_into(&mut app, [name("Alpha")]);
+        assert_eq!(undo_steps(&app), 0);
+    }
+
+    #[test]
+    fn closing_with_changes_asks_and_ignores_other_input_meanwhile() {
+        let mut app = app_with_selected_item();
+        let id = window::Id::unique();
+        type_into(&mut app, [UiMessage::ItemNameChanged("Beta".to_owned())]);
+
+        let _ = app.update(Message::CloseRequested(id));
+        assert!(app.exit_slot.lock().unwrap().is_none());
+        type_into(&mut app, [UiMessage::ItemNameChanged("Betaa".to_owned())]);
+        assert_eq!(app.state.items[0].name(), "Beta");
+
+        type_into(&mut app, [UiMessage::PromptCancel]);
+        assert!(app.exit_slot.lock().unwrap().is_none());
+
+        let _ = app.update(Message::CloseRequested(id));
+        type_into(&mut app, [UiMessage::PromptDiscard]);
+        let exit = app.exit_slot.lock().unwrap().take().unwrap();
+        assert_eq!(exit.get(&ItemId::from("a")).unwrap().name(), "Alpha");
+    }
+
+    #[test]
+    fn closing_without_changes_closes_at_once() {
+        let mut app = app_with_selected_item();
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        assert!(app.exit_slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn view_settings_come_back_next_session_without_touching_the_items() {
+        let dir = std::env::temp_dir().join(format!("dcv_view_session_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("items.json");
+        let item = |id: &str, size: &str| {
+            crate::model::Item::new(id, id, "Rust", crate::model::Position::new(1.0, 2.0, 3.0))
+                .with_property("size", size)
+                .with_property("team", "core")
+        };
+        let items: ItemMap = [item("a", "1.1"), item("b", "7.3")].into_iter().collect();
+        items.save_to_file(&data).unwrap();
+        let before = std::fs::read(&data).unwrap();
+        let open = || {
+            let config = RenderConfig {
+                save_path: Some(data.clone()),
+                view_settings_path: Some(dir.join("settings/view.json")),
+                ..RenderConfig::default()
+            };
+            let slot = Arc::new(Mutex::new(None));
+            App::new(&items, config, "test", Size::new(800.0, 600.0), slot)
+        };
+        let is_pending = |app: &App| app.state.view_store.as_ref().unwrap().is_pending();
+
+        let mut app = open();
+        let bucket = &app.state.derived.numeric_property_buckets["size"][0];
+        let bounds = (bucket.low, bucket.high);
+        let team = ColorTarget::PropertyValue("team".to_owned(), "core".to_owned());
+        type_into(
+            &mut app,
+            [
+                UiMessage::BucketHiddenToggled("size".to_owned(), bounds),
+                UiMessage::SearchChanged("a".to_owned()),
+                UiMessage::PresetNameChanged("small".to_owned()),
+                UiMessage::SavePreset,
+                UiMessage::BookmarkName("home".to_owned()),
+                UiMessage::SaveBookmark,
+                UiMessage::ColorEdited(ColorTarget::Tag("Rust".to_owned()), [0.1, 0.2, 0.3]),
+                UiMessage::ColorEdited(team, [0.4, 0.5, 0.6]),
+                UiMessage::GradientContrast("size".to_owned(), 2.0),
+                UiMessage::AxisLabelChanged(Axis::Up, "Sky".to_owned()),
+                UiMessage::RegionLabelChanged(Region::Down, "Ground".to_owned()),
+            ],
+        );
+        assert!(is_pending(&app));
+        let _ = app.update(Message::SaveViewSettings);
+        assert!(!is_pending(&app));
+        // The last change is still waiting when the window closes.
+        type_into(
+            &mut app,
+            [UiMessage::RegionLabelChanged(Region::Up, "High".to_owned())],
+        );
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+
+        let mut next = open();
+        assert!(next.state.bookmarks == app.state.bookmarks && next.state.bookmarks.len() == 1);
+        assert!(next.state.filter_presets == app.state.filter_presets);
+        assert_eq!(next.state.custom_colors["Rust"], [0.1, 0.2, 0.3]);
+        assert_eq!(
+            next.state.property_value_colors["team"]["core"],
+            [0.4, 0.5, 0.6]
+        );
+        assert_eq!(next.state.gradient_styles["size"].contrast, 2.0);
+        assert_eq!(next.state.axis_labels.up, "Sky");
+        assert_eq!(next.state.region_labels.down, "Ground");
+        assert_eq!(next.state.region_labels.up, "High");
+        assert!(!is_pending(&next));
+
+        // The current filters are not remembered, but the preset still fits.
+        assert_eq!(next.state.derived.visible_items.len(), 2);
+        type_into(&mut next, [UiMessage::ApplyPreset(0)]);
+        assert_eq!(next.state.search_query, "a");
+        // "a" also matches the shared "team" property key, so the
+        // remaining item is the one outside the hidden size bucket.
+        assert_eq!(next.state.derived.visible_items.len(), 1);
+        assert_eq!(next.state.derived.visible_items[0].0, ItemId::from("b"));
+
+        assert_eq!(std::fs::read(&data).unwrap(), before);
+        drop((app, next));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn light_messages_skip_the_change_baseline() {
         assert!(is_light(&Message::Tick(Instant::now())));
         assert!(!is_light(&Message::Ui(UiMessage::Undo)));
+    }
+
+    fn item_at(id: &str, x: f32, y: f32, z: f32) -> crate::model::Item {
+        crate::model::Item::new(id, id, "T", Position::new(x, y, z))
+    }
+
+    fn app_with(items: impl IntoIterator<Item = crate::model::Item>) -> App {
+        let config = RenderConfig {
+            save_path: Some("no-such-dir/items.json".into()),
+            ..RenderConfig::default()
+        };
+        let slot = Arc::new(Mutex::new(None));
+        let items = items.into_iter().collect();
+        App::new(&items, config, "test", Size::new(1280.0, 800.0), slot)
+    }
+
+    fn number(field: &NumField, text: &str) -> UiMessage {
+        UiMessage::NumberEdited(field.clone(), text.to_owned())
+    }
+
+    fn finish_camera_transition(app: &mut App) {
+        std::thread::sleep(Duration::from_millis(520));
+        app.state.advance_camera_transition();
+    }
+
+    /// Clicks the center of every visible item that is on screen. Each click
+    /// has to pick that item, or one in front of it. Returns how many.
+    fn click_every_item(app: &mut App, context: &str) -> usize {
+        let state = &mut app.state;
+        let (width, height) = state.viewport;
+        let eye = state.camera.position();
+        let center = |item: &crate::model::Item| glam::Vec3::from(item.position().as_array());
+        let items: Vec<_> = state
+            .items
+            .iter()
+            .filter(|item| state.is_visible(item))
+            .cloned()
+            .collect();
+        let mut clicks = 0;
+        for item in &items {
+            let point = state.camera.project_to_screen(center(item), state.viewport);
+            let Some((x, y)) =
+                point.filter(|(x, y)| (0.0..width).contains(x) && (0.0..height).contains(y))
+            else {
+                continue;
+            };
+            state.selected_id = None;
+            state.pick_and_select(x, y, false);
+            let picked = items
+                .iter()
+                .find(|other| Some(other.id()) == state.selected_id.as_ref())
+                .unwrap_or_else(|| panic!("{context}: nothing picked at {:?}", item.id()));
+            assert!(
+                picked.id() == item.id()
+                    || center(picked).distance(eye) <= center(item).distance(eye),
+                "{context}: picked {:?}, which is behind {:?}",
+                picked.id(),
+                item.id()
+            );
+            clicks += 1;
+        }
+        clicks
+    }
+
+    #[test]
+    fn clicking_an_item_picks_it_at_every_scale() {
+        for spread in [
+            0.0_f32, 0.5, 2.0, 5.0, 30.0, 100.0, 500.0, 5_000.0, 50_000.0,
+        ] {
+            for offset in [0.0, 100.0, 1_000.0] {
+                let mut app = app_with((0..12).map(|n| {
+                    let turn = n as f32 * 0.9;
+                    item_at(
+                        &format!("i{n}"),
+                        offset + spread * turn.cos(),
+                        spread * (turn * 1.7).sin(),
+                        offset + spread * turn.sin(),
+                    )
+                }));
+                let context = format!("spread {spread}, offset {offset}");
+                assert_eq!(click_every_item(&mut app, &context), 12, "{context}");
+                for step in 0..8 {
+                    app.state
+                        .orbit_camera(40.0, if step % 2 == 0 { 11.0 } else { -9.0 });
+                    assert!(click_every_item(&mut app, &context) > 0, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_an_item_picks_it_after_the_camera_moved_in() {
+        let bundled = ItemMap::load_from_file("data/items.json").unwrap();
+        let mut app = app_with(bundled.iter().cloned());
+        assert!(click_every_item(&mut app, "bundled") > 0);
+        for region in [
+            Region::NorthEast,
+            Region::NorthWest,
+            Region::SouthEast,
+            Region::SouthWest,
+        ] {
+            type_into(
+                &mut app,
+                [UiMessage::ShowAllRegions, UiMessage::RegionOnly(region)],
+            );
+            finish_camera_transition(&mut app);
+            click_every_item(&mut app, &format!("only {region:?}"));
+        }
+
+        let mut app = app_with([
+            item_at("a", 5_000.0, 0.0, 5_000.0),
+            item_at("b", -5_000.0, 0.0, 0.0),
+        ]);
+        app.state.selected_id = Some(ItemId::from("a"));
+        app.state.focus_on_selected();
+        finish_camera_transition(&mut app);
+        assert!(click_every_item(&mut app, "focused") > 0);
+    }
+
+    #[test]
+    fn typing_a_negative_number_keeps_the_settings_of_its_property() {
+        let mut app = app_with([
+            item_at("a", 0.0, 0.0, 0.0).with_property("n", "10"),
+            item_at("b", 1.0, 0.0, 0.0).with_property("n", "50"),
+        ]);
+        let bucket = &app.state.derived.numeric_property_buckets["n"][0];
+        let bounds = (bucket.low, bucket.high);
+        type_into(
+            &mut app,
+            [
+                UiMessage::GradientContrast("n".to_owned(), 2.0),
+                UiMessage::PropertyChoice(PropertyRole::SizeBy, KeyChoice::Key("n".to_owned())),
+                UiMessage::BucketCountStep("n".to_owned(), 3),
+                UiMessage::BucketHiddenToggled("n".to_owned(), bounds),
+            ],
+        );
+        let settings = |app: &App| {
+            let state = &app.state;
+            (
+                state.gradient_styles.clone(),
+                state.size_by_property.clone(),
+                state.numeric_bucket_counts.clone(),
+                state.hidden_numeric_buckets.clone(),
+            )
+        };
+        let before = settings(&app);
+        assert!(before.0.len() == 1 && before.1.is_some() && before.2.len() == 1);
+        assert_eq!(before.3.len(), 1);
+
+        app.state.selected_id = Some(ItemId::from("a"));
+        for text in ["1", "", "-", "-5"] {
+            type_into(
+                &mut app,
+                [UiMessage::ItemPropertyChanged(
+                    "n".to_owned(),
+                    text.to_owned(),
+                )],
+            );
+            assert!(settings(&app) == before, "lost after typing {text:?}");
+        }
+
+        // Another property of the same name later starts afresh, but undoing
+        // the removal brings everything back.
+        type_into(&mut app, [UiMessage::RemovePropertyKey("n".to_owned())]);
+        let removed = settings(&app);
+        assert!(removed.0.is_empty() && removed.1.is_none());
+        assert!(removed.2.is_empty() && removed.3.is_empty());
+        type_into(&mut app, [UiMessage::Undo]);
+        assert!(settings(&app) == before);
+        type_into(&mut app, [UiMessage::Redo]);
+        assert!(settings(&app) == removed);
+    }
+
+    #[test]
+    fn a_new_item_does_not_inherit_links_to_a_deleted_one() {
+        let mut linked = item_at("a", 0.0, 0.0, 0.0);
+        linked
+            .links_mut()
+            .extend(["added-1", "added-2"].map(ItemId::from));
+        let mut app = app_with([linked]);
+        type_into(
+            &mut app,
+            [
+                UiMessage::NewItemName("New".to_owned()),
+                UiMessage::NewItemTag("T".to_owned()),
+                UiMessage::AddItem,
+            ],
+        );
+        assert_eq!(app.state.items.len(), 2);
+        assert!(app.state.geometry.connections.len() == 0);
+    }
+
+    #[test]
+    fn a_blank_offset_or_coordinate_is_zero_and_an_unreadable_one_blocks() {
+        let mut app = app_with([item_at("a", 1.0, 2.0, 3.0)]);
+        app.state.multi_selected.insert(ItemId::from("a"));
+        let offset = NumField::BulkMove(0);
+        type_into(
+            &mut app,
+            [
+                number(&offset, "15"),
+                number(&offset, ""),
+                UiMessage::BulkMove,
+            ],
+        );
+        assert_eq!(app.state.items[0].position(), Position::new(1.0, 2.0, 3.0));
+        type_into(
+            &mut app,
+            [
+                number(&offset, "15"),
+                number(&offset, "15-"),
+                UiMessage::NumberSubmitted(offset.clone()),
+                UiMessage::BulkMove,
+            ],
+        );
+        assert_eq!(app.state.items[0].position(), Position::new(1.0, 2.0, 3.0));
+        assert_eq!(app.ui.number_drafts[&offset], "15-");
+        type_into(&mut app, [number(&offset, "4"), UiMessage::BulkMove]);
+        assert_eq!(app.state.items[0].position(), Position::new(5.0, 2.0, 3.0));
+
+        let coordinate = NumField::NewItem(1);
+        type_into(
+            &mut app,
+            [
+                UiMessage::NewItemName("New".to_owned()),
+                UiMessage::NewItemTag("T".to_owned()),
+                number(&coordinate, "7"),
+                number(&coordinate, "7x"),
+                UiMessage::AddItem,
+            ],
+        );
+        assert_eq!(app.state.items.len(), 1);
+        type_into(&mut app, [number(&coordinate, ""), UiMessage::AddItem]);
+        assert_eq!(app.state.items[1].position().y, 0.0);
+    }
+
+    #[test]
+    fn a_position_field_shows_the_position_again_after_undo() {
+        let mut app = app_with_selected_item();
+        let x = NumField::ItemPosition(0);
+        type_into(&mut app, [number(&x, "5"), number(&x, "5.")]);
+        assert_eq!(app.ui.number_drafts[&x], "5.");
+        type_into(&mut app, [UiMessage::Undo]);
+        assert_eq!(app.state.items[0].position().x, 0.0);
+        assert!(!app.ui.number_drafts.contains_key(&x));
+    }
+
+    #[test]
+    fn small_ranges_have_distinct_labels_and_group_boxes() {
+        let mut app = app_with((1..=5).flat_map(|n| {
+            (0..2).map(move |k| {
+                item_at(&format!("i{n}{k}"), n as f32 * 10.0, k as f32, 0.0)
+                    .with_property("err", format!("0.0{n}"))
+            })
+        }));
+        type_into(
+            &mut app,
+            [UiMessage::PropertyChoice(
+                PropertyRole::GroupBy,
+                KeyChoice::Key("err".to_owned()),
+            )],
+        );
+        let buckets = &app.state.derived.numeric_property_buckets["err"];
+        let labels: HashSet<String> = buckets
+            .iter()
+            .map(super::super::state::bucket_label)
+            .collect();
+        assert_eq!(labels.len(), buckets.len(), "{labels:?}");
+        let used = buckets.iter().filter(|bucket| bucket.count > 0).count();
+        // 12 edges of 2 vertices each.
+        assert_eq!(app.state.geometry.groups.len(), used * 24);
+    }
+
+    #[test]
+    fn undoing_a_rename_moves_colors_and_hidden_state_back() {
+        let item = |id: &str, team: &str| item_at(id, 0.0, 0.0, 0.0).with_property("team", team);
+        let mut app = app_with([item("a", "core"), item("b", "").with_property("n", "1")]);
+        let color = [1.0, 0.0, 0.0];
+        let value = ColorTarget::PropertyValue("team".to_owned(), "core".to_owned());
+        type_into(
+            &mut app,
+            [
+                UiMessage::ColorEdited(ColorTarget::Tag("T".to_owned()), color),
+                UiMessage::TagHiddenToggled("T".to_owned()),
+                UiMessage::ColorEdited(value, color),
+                UiMessage::PropertyValueHiddenToggled("team".to_owned(), "core".to_owned()),
+                UiMessage::PropertyChoice(PropertyRole::ColorBy, KeyChoice::Key("team".to_owned())),
+            ],
+        );
+        let settings = |app: &App| {
+            let state = &app.state;
+            let colors: std::collections::BTreeMap<_, _> = state
+                .property_value_colors
+                .iter()
+                .filter(|(_, colors)| !colors.is_empty())
+                .map(|(key, colors)| (key.clone(), colors.clone()))
+                .collect();
+            let hidden: std::collections::BTreeMap<_, _> = state
+                .hidden_property_values
+                .iter()
+                .filter(|(_, hidden)| !hidden.is_empty())
+                .map(|(key, hidden)| (key.clone(), hidden.clone()))
+                .collect();
+            (
+                state.custom_colors.clone(),
+                state.hidden_tags.clone(),
+                colors,
+                hidden,
+                state.color_by_property.clone(),
+            )
+        };
+        let start = settings(&app);
+        assert!(!app.state.derived.is_dirty);
+
+        let text = str::to_owned;
+        let renames = [
+            [
+                UiMessage::TagDraftChanged(text("T"), text("U")),
+                UiMessage::TagRenameSubmitted(text("T")),
+            ],
+            [
+                UiMessage::PropertyValueDraftChanged(text("team"), text("core"), text("main")),
+                UiMessage::PropertyValueRenameSubmitted(text("team"), text("core")),
+            ],
+            [
+                UiMessage::PropertyKeyDraftChanged(text("team"), text("group")),
+                UiMessage::PropertyKeyRenameSubmitted(text("team")),
+            ],
+        ];
+        let mut history = vec![start];
+        for rename in renames {
+            type_into(&mut app, rename);
+            history.push(settings(&app));
+            assert!(app.state.derived.is_dirty);
+        }
+        assert_eq!(history[3].0["U"], color);
+        assert_eq!(history[3].2["group"]["main"], color);
+        assert_eq!(history[3].4.as_deref(), Some("group"));
+
+        for _ in 0..2 {
+            for step in (0..3).rev() {
+                type_into(&mut app, [UiMessage::Undo]);
+                assert!(settings(&app) == history[step], "undo to {step}");
+            }
+            assert!(!app.state.derived.is_dirty);
+            for (step, expected) in history.iter().enumerate().skip(1) {
+                type_into(&mut app, [UiMessage::Redo]);
+                assert!(settings(&app) == *expected, "redo to {step}");
+            }
+        }
+
+        // A color changed after the rename stays with the tag.
+        let green = [0.0, 1.0, 0.0];
+        type_into(
+            &mut app,
+            [
+                UiMessage::ColorEdited(ColorTarget::Tag("U".to_owned()), green),
+                UiMessage::UndoTo(3),
+            ],
+        );
+        assert_eq!(app.state.custom_colors, [("T".to_owned(), green)].into());
+    }
+
+    #[test]
+    fn undoing_every_kind_of_property_edit_leaves_nothing_unsaved() {
+        let mut app = app_with([
+            item_at("a", 0.0, 0.0, 0.0).with_property("note", ""),
+            item_at("b", 1.0, 0.0, 0.0).with_property("note", "hi"),
+        ]);
+        let edits = [
+            vec![
+                UiMessage::PropertyKeyDraftChanged("note".to_owned(), "memo".to_owned()),
+                UiMessage::PropertyKeyRenameSubmitted("note".to_owned()),
+            ],
+            vec![UiMessage::RemovePropertyKey("note".to_owned())],
+        ];
+        for edit in edits {
+            type_into(&mut app, edit);
+            assert!(app.state.derived.is_dirty);
+            type_into(&mut app, [UiMessage::Undo]);
+            assert!(!app.state.derived.is_dirty);
+            type_into(&mut app, [UiMessage::Redo]);
+            assert!(app.state.derived.is_dirty);
+            type_into(&mut app, [UiMessage::Undo]);
+        }
+        let map = app.state.item_map();
+        let a = map.get(&ItemId::from("a")).unwrap();
+        assert_eq!(a.properties()["note"], "");
+    }
+
+    #[test]
+    fn a_move_out_of_range_moves_nothing_and_says_so() {
+        let mut app = app_with([item_at("a", 3e38, 0.0, 0.0), item_at("b", 0.0, 0.0, 0.0)]);
+        let ids = ["a", "b"].map(ItemId::from);
+        app.state.multi_selected.extend(ids);
+        type_into(
+            &mut app,
+            [number(&NumField::BulkMove(0), "3e38"), UiMessage::BulkMove],
+        );
+        let sum: f32 = app.state.items.iter().map(|item| item.position().x).sum();
+        assert_eq!(sum, 3e38);
+        assert!(app.state.bulk_edit_form.move_error.is_some());
+        assert_eq!(app.ui.number_drafts[&NumField::BulkMove(0)], "3e38");
+        type_into(&mut app, [number(&NumField::BulkMove(0), "1")]);
+        assert!(app.state.bulk_edit_form.move_error.is_none());
+    }
+
+    #[test]
+    fn an_import_past_the_item_limit_is_refused() {
+        let limit = crate::model::MAX_ITEMS;
+        let mut app = app_with([item_at("a", 0.0, 0.0, 0.0), item_at("b", 0.0, 0.0, 0.0)]);
+        let many = |n: usize| -> ItemMap {
+            (0..n)
+                .map(|n| item_at(&n.to_string(), 0.0, 0.0, 0.0))
+                .collect()
+        };
+        app.state
+            .finish_import(Ok((many(limit - 1), Default::default())));
+        assert_eq!(app.state.items.len(), 2);
+        assert!(matches!(app.state.import_status, SaveStatus::Error(_)));
+        app.state
+            .finish_import(Ok((many(limit - 2), Default::default())));
+        assert_eq!(app.state.items.len(), limit);
+    }
+
+    #[test]
+    fn undoing_an_items_creation_deselects_it() {
+        let mut app = app_with_selected_item();
+        type_into(&mut app, [UiMessage::Duplicate]);
+        let copy = app.state.selected_id.clone().unwrap();
+        assert_ne!(copy, ItemId::from("a"));
+        app.state.multi_selected.insert(copy);
+        type_into(&mut app, [UiMessage::Undo]);
+        assert!(app.state.selected_id.is_none());
+        assert!(app.state.multi_selected.is_empty());
+    }
+
+    fn press(app: &mut App, character: &str, code: key::Code, modifiers: keyboard::Modifiers) {
+        let key = keyboard::Key::Character(character.into());
+        let baseline = app.state.begin_change();
+        let _ = app.handle_keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        app.state.finish_change(baseline, None);
+    }
+
+    #[test]
+    fn letter_shortcuts_follow_the_layout() {
+        let ctrl = keyboard::Modifiers::CTRL;
+        let mut app = app_with_selected_item();
+        type_into(&mut app, [UiMessage::DeleteSelected]);
+        // On a German keyboard, Z is where Y is on a US one.
+        press(&mut app, "z", key::Code::KeyY, ctrl);
+        assert_eq!(app.state.items.len(), 1);
+        press(&mut app, "y", key::Code::KeyZ, ctrl);
+        assert_eq!(app.state.items.len(), 0);
+        // A Russian keyboard has no Latin letters.
+        press(&mut app, "\u{44f}", key::Code::KeyZ, ctrl);
+        assert_eq!(app.state.items.len(), 1);
+        press(
+            &mut app,
+            "\u{440}",
+            key::Code::KeyH,
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.state.show_help);
+    }
+
+    #[test]
+    fn tab_and_ctrl_d_do_nothing_while_typing() {
+        let mut app = app_with_selected_item();
+        app.state.items.push(item_at("b", 1.0, 0.0, 0.0));
+        app.state.refresh();
+        // The key alone does nothing before the focus is known.
+        press(&mut app, "d", key::Code::KeyD, keyboard::Modifiers::CTRL);
+        press(&mut app, "\t", key::Code::Tab, keyboard::Modifiers::empty());
+        for shortcut in [
+            Shortcut::Duplicate,
+            Shortcut::CycleSelection { forward: true },
+        ] {
+            let _ = app.update(Message::Shortcut(shortcut, true));
+            assert_eq!(app.state.items.len(), 2);
+            assert_eq!(app.state.selected_id, Some(ItemId::from("a")));
+        }
+        let _ = app.update(Message::Shortcut(
+            Shortcut::CycleSelection { forward: true },
+            false,
+        ));
+        assert_eq!(app.state.selected_id, Some(ItemId::from("b")));
+        let _ = app.update(Message::Shortcut(Shortcut::Duplicate, false));
+        assert_eq!(app.state.items.len(), 3);
+    }
+
+    #[test]
+    fn without_files_nothing_is_written_and_the_edits_stay() {
+        let mut app = app_with_selected_item();
+        app.state.files_available = false;
+        type_into(
+            &mut app,
+            [
+                UiMessage::ItemNameChanged("Beta".to_owned()),
+                UiMessage::ExportPath("no-such-dir/out.json".to_owned()),
+                UiMessage::Export,
+                UiMessage::ImportPath("no-such-dir/in.json".to_owned()),
+                UiMessage::Import,
+                UiMessage::ScreenshotPath("no-such-dir/shot.png".to_owned()),
+                UiMessage::Screenshot,
+            ],
+        );
+        for status in [
+            &app.state.export_status,
+            &app.state.import_status,
+            &app.state.screenshot_status,
+        ] {
+            assert!(matches!(status, SaveStatus::Error(_)));
+        }
+        assert!(app.state.prompt.is_none() && app.state.derived.is_dirty);
+        assert_eq!(app.state.items[0].name(), "Beta");
+    }
+
+    #[test]
+    fn closing_waits_for_a_screenshot_being_written() {
+        let mut app = app_with_selected_item();
+        type_into(
+            &mut app,
+            [
+                UiMessage::ItemNameChanged("Beta".to_owned()),
+                UiMessage::ScreenshotPath("no-such-dir/shot.png".to_owned()),
+            ],
+        );
+        let pixels = window::Screenshot::new(vec![0; 4], Size::new(1, 1), 1.0);
+        let _ = app.update(Message::ScreenshotCaptured(pixels.clone()));
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        assert!(app.state.prompt.is_none());
+        let _ = app.update(Message::ScreenshotSaved(Ok(4)));
+        assert!(app.state.prompt.is_some());
+
+        // Also when the changes are discarded while it's being written.
+        type_into(&mut app, [UiMessage::PromptCancel]);
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        let _ = app.update(Message::ScreenshotCaptured(pixels));
+        type_into(&mut app, [UiMessage::PromptDiscard]);
+        assert!(app.exit_slot.lock().unwrap().is_none());
+        let _ = app.update(Message::ScreenshotSaved(Ok(4)));
+        assert!(app.exit_slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn replace_existing_counts_as_it_was_when_generate_was_pressed() {
+        for replace in [false, true] {
+            let mut app = app_with_selected_item();
+            // Not a URL, so that nothing is contacted.
+            type_into(
+                &mut app,
+                [
+                    UiMessage::OllamaHost("not a url".to_owned()),
+                    UiMessage::ReplaceExisting(replace),
+                    UiMessage::Generate,
+                    UiMessage::ReplaceExisting(!replace),
+                ],
+            );
+            let id = app.state.generation_request.unwrap();
+            let graph = crate::ollama::GeneratedGraph {
+                items: Vec::new(),
+                skipped: 0,
+            };
+            app.state.finish_generation(id, Ok(graph));
+            assert_eq!(app.state.items.is_empty(), replace);
+        }
     }
 }

@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use dcv::{AxisLabels, Item, ItemMap, Position, RegionLabels, RenderConfig, renderer};
+use dcv::{
+    AxisLabels, Item, ItemMap, LoadReport, Position, RegionLabels, RenderConfig, renderer,
+    view_settings_path_for,
+};
 
 /// Demo viewer for `dcv`. Loads `--items` if present, otherwise falls
 /// back to a synthetic demo scattered across all 8 compass octants.
@@ -32,7 +35,10 @@ fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
-    let (map, window_title, save_path) = load_map(&args.items)?;
+    let (map, window_title, save_path, load_report) = load_map(&args.items)?;
+    for issue in load_report.issues() {
+        eprintln!("warning: {}: {issue}", args.items.display());
+    }
 
     println!("starting renderer with {} items", map.len());
     println!("controls: left-drag orbit, scroll zoom, F free-fly, R reframe, F11 fullscreen");
@@ -50,25 +56,15 @@ fn main() -> anyhow::Result<()> {
         println!("          {}", args.items.display());
     }
 
-    let mut render_config = demo_render_config(save_path.clone());
+    let view_settings_path = save_path.as_deref().and_then(view_settings_path_for);
+    let mut render_config = demo_render_config(save_path);
+    render_config.view_settings_path = view_settings_path;
+    render_config.load_report = load_report;
     render_config.initial_window_size = args.width.zip(args.height);
 
-    let final_map = renderer::run(map, &window_title, render_config)?;
-
-    // A belt-and-suspenders save on exit, in case the window was closed
-    // without ever pressing Ctrl+S/Save — `renderer::run`'s own live
-    // Save affordance already covers the common case, but nothing forces
-    // it. Skipped entirely for synthetic demo data (`save_path` is only
-    // `Some` when `--items` was an actual file) so exploring the demo
-    // can never accidentally write demo nodes over real data.
-    if let Some(path) = save_path {
-        if is_csv_path(&path) {
-            final_map.save_to_csv_file(&path)?;
-        } else {
-            final_map.save_to_file(&path)?;
-        }
-        println!("saved {} items to {}", final_map.len(), path.display());
-    }
+    // Nothing to save here: with a `save_path`, the window itself asks
+    // about unsaved changes before it closes.
+    renderer::run(map, &window_title, render_config)?;
 
     println!("renderer exited");
 
@@ -113,18 +109,19 @@ fn demo_render_config(save_path: Option<PathBuf>) -> RenderConfig {
 /// data was loaded from it — left `None` for the synthetic demo
 /// fallback, so a "Save" (or `Ctrl+S`) pressed while just exploring the
 /// demo can never overwrite `items_path` with synthetic nodes.
-fn load_map(items_path: &Path) -> anyhow::Result<(ItemMap, String, Option<PathBuf>)> {
+fn load_map(items_path: &Path) -> anyhow::Result<(ItemMap, String, Option<PathBuf>, LoadReport)> {
     if file_is_non_empty(items_path) {
         println!("loading items: {}", items_path.display());
-        let map = if is_csv_path(items_path) {
-            ItemMap::load_from_csv_file(items_path)?
+        let (map, report) = if is_csv_path(items_path) {
+            ItemMap::load_from_csv_file_with_report(items_path)?
         } else {
-            ItemMap::load_from_file(items_path)?
+            ItemMap::load_from_file_with_report(items_path)?
         };
         return Ok((
             map,
             "3D Data Explorer — Item Map".to_owned(),
             Some(items_path.to_owned()),
+            report,
         ));
     }
 
@@ -133,6 +130,7 @@ fn load_map(items_path: &Path) -> anyhow::Result<(ItemMap, String, Option<PathBu
         synthetic_demo_map(),
         "3D Data Explorer — Demo Data".to_owned(),
         None,
+        LoadReport::default(),
     ))
 }
 
