@@ -372,6 +372,16 @@ enum ViewEdit {
     RemoveKey(String),
 }
 
+/// What one edit, undo or redo did to the view settings.
+struct ViewChange {
+    edit: ViewEdit,
+    /// Whether `edit` was taken back rather than made.
+    undone: bool,
+    dropped: Vec<KeySettings>,
+    /// The keys whose settings an undo or redo put back.
+    restored: Vec<String>,
+}
+
 /// What a setting's old and new name held before [`move_setting`].
 #[derive(Clone, Debug)]
 struct Moved<V> {
@@ -672,6 +682,12 @@ pub struct State {
     saving_items: Option<ItemMap>,
     /// Same, for a running export that is overwriting `save_path`.
     source_export: Option<ItemMap>,
+    /// What happened to the view settings along with the items since
+    /// `saved_items_snapshot`, for a "Discard" to take back. Only what
+    /// changed something is in it.
+    unsaved_view_changes: Vec<ViewChange>,
+    /// How many of those `saving_items` or `source_export` include.
+    view_changes_in_save: usize,
     /// Blank properties that are real data — see [`blank_properties`].
     explicit_blanks: HashSet<(ItemId, String)>,
     /// Problems found while loading the initial items.
@@ -1448,6 +1464,8 @@ impl State {
             redo_stack: Vec::new(),
             view_edit: ViewEdit::None,
             dropped_settings: Vec::new(),
+            unsaved_view_changes: Vec::new(),
+            view_changes_in_save: 0,
             history_jumped: false,
             field_edit: None,
             axis_labels: render_config.axis_labels,
@@ -1647,6 +1665,45 @@ impl State {
         }
     }
 
+    fn forget_saved_view_changes(&mut self) {
+        let saved = std::mem::take(&mut self.view_changes_in_save);
+        self.unsaved_view_changes.drain(..saved);
+    }
+
+    fn note_view_change(&mut self, change: ViewChange) {
+        let changed_something = !matches!(change.edit, ViewEdit::None)
+            || !change.dropped.is_empty()
+            || !change.restored.is_empty();
+        if self.saved_items_snapshot.is_some() && changed_something {
+            self.unsaved_view_changes.push(change);
+        }
+    }
+
+    /// If the user chose to discard the unsaved edits, gives the names in
+    /// the saved items their view settings back. Settings that were changed
+    /// on their own stay as they are.
+    pub(super) fn discard_view_changes(&mut self) {
+        if !self.discarded {
+            return;
+        }
+        while let Some(change) = self.unsaved_view_changes.pop() {
+            for key in change.restored {
+                let removed =
+                    matches!(&change.edit, ViewEdit::RemoveKey(removed) if *removed == key);
+                self.take_key_settings(&key, removed);
+            }
+            if change.undone {
+                self.redo_view_edit(change.edit);
+            } else {
+                self.undo_view_edit(change.edit);
+            }
+            for settings in change.dropped {
+                self.restore_key_settings(settings);
+            }
+        }
+        self.track_view_settings();
+    }
+
     /// Whether saving would replace a file that didn't load as written.
     pub(super) fn is_source_lossy(&self) -> bool {
         self.lossy_source
@@ -1702,6 +1759,7 @@ impl State {
         self.end_field_edit();
         let map = self.item_map();
         self.saving_items = Some(map.clone());
+        self.view_changes_in_save = self.unsaved_view_changes.len();
         log::debug!("saving {} items to {}", map.len(), path.display());
         self.save_status = SaveStatus::InProgress;
         Task::perform(
@@ -1728,6 +1786,7 @@ impl State {
                 log::debug!("saved {count} items");
                 self.save_status = SaveStatus::Success(count);
                 self.saved_items_snapshot = self.saving_items.take();
+                self.forget_saved_view_changes();
                 self.lossy_source = false;
             }
             Err(err) => {
@@ -1777,6 +1836,9 @@ impl State {
 
         let visible = self.without_backfill(self.items.iter().filter(|item| self.is_visible(item)));
         self.source_export = is_source.then(|| visible.clone());
+        if is_source {
+            self.view_changes_in_save = self.unsaved_view_changes.len();
+        }
 
         log::debug!(
             "exporting {} visible items to {}",
@@ -1809,6 +1871,7 @@ impl State {
             && result.is_ok()
         {
             self.saved_items_snapshot = Some(exported);
+            self.forget_saved_view_changes();
             self.lossy_source = false;
         }
         self.export_status = match result {
@@ -2864,8 +2927,8 @@ impl State {
         let current = Step {
             items: std::mem::take(&mut self.items),
             explicit_blanks: std::mem::take(&mut self.explicit_blanks),
-            edit,
-            dropped,
+            edit: edit.clone(),
+            dropped: dropped.clone(),
         };
         let (from, to) = if back {
             (&mut self.undo_stack, &mut self.redo_stack)
@@ -2880,6 +2943,12 @@ impl State {
             );
             self.items = step.items;
             self.explicit_blanks = step.explicit_blanks;
+            self.note_view_change(ViewChange {
+                edit,
+                undone: back,
+                dropped,
+                restored: step.dropped.iter().map(|s| s.key.clone()).collect(),
+            });
             for settings in step.dropped {
                 self.restore_key_settings(settings);
             }
@@ -3169,7 +3238,8 @@ impl State {
             .and_then(|(key, scales)| item.properties().get(key).and_then(|v| scales.get(v)))
             .copied()
             .unwrap_or(1.0);
-        let focus_dist = FOCUS_DISTANCE * (self.cube_scale * item_scale).max(0.6);
+        let focus_dist = (FOCUS_DISTANCE * (self.cube_scale * item_scale).max(0.6))
+            .max(Camera::min_view_distance(target));
 
         log::debug!("focusing camera on {id:?}");
         self.start_camera_transition(target + direction * focus_dist, target);
@@ -3322,6 +3392,12 @@ impl State {
             let keys_before = shared_property_keys(&baseline.items);
             let keys = shared_property_keys(&self.items);
             dropped.extend(self.drop_missing_keys(&keys_before, &keys, &view_edit));
+            self.note_view_change(ViewChange {
+                edit: view_edit.clone(),
+                undone: false,
+                dropped: dropped.clone(),
+                restored: Vec::new(),
+            });
             let step = Step {
                 items: baseline.items,
                 explicit_blanks: baseline.explicit_blanks,
@@ -4825,6 +4901,104 @@ mod tests {
         assert_eq!(state.request_close(id), None);
         assert_eq!(state.discard_changes(), Some(id));
         assert_eq!(Some(state.exit_items()), state.saved_items_snapshot);
+    }
+
+    #[test]
+    fn discarding_also_takes_back_what_the_edits_did_to_the_view_settings() {
+        const RED: [f32; 3] = [1.0, 0.0, 0.0];
+        const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+        fn edit(state: &mut State, change: impl FnOnce(&mut State)) {
+            let baseline = state.begin_change();
+            change(state);
+            state.finish_change(baseline, None);
+        }
+        fn rename_tag(state: &mut State, old: &str, new: &str) {
+            edit(state, |state| {
+                state.tag_name_drafts.insert(old.to_owned(), new.to_owned());
+                state.rename_tag(old);
+            });
+        }
+        let start = || {
+            let items = [("a", "Rust", "1"), ("b", "Go", "9")].map(|(id, tag, loc)| {
+                Item::new(id, id, tag, Position::new(0.0, 0.0, 0.0)).with_property("loc", loc)
+            });
+            let config = RenderConfig {
+                save_path: Some(PathBuf::from("no-such-dir/items.json")),
+                ..RenderConfig::default()
+            };
+            let items = items.into_iter().collect();
+            let mut state = State::new(&items, config, "t", (800.0, 600.0));
+            state.custom_colors.insert("Rust".to_owned(), RED);
+            let colors = HashMap::from([("1".to_owned(), RED)]);
+            state.property_value_colors.insert("loc".to_owned(), colors);
+            state.set_gradient_style("loc", GradientStyle::default());
+            state
+        };
+        let discard = |state: &mut State| {
+            let id = window::Id::unique();
+            assert_eq!(state.request_close(id), None);
+            assert_eq!(state.discard_changes(), Some(id));
+            state.discard_view_changes();
+        };
+        let original = start().view_settings();
+
+        // Renames and removals, some undone and redone on the way.
+        let mut state = start();
+        rename_tag(&mut state, "Rust", "Rs");
+        edit(&mut state, |state| state.remove_property_key("loc"));
+        edit(&mut state, State::undo);
+        edit(&mut state, State::undo);
+        edit(&mut state, State::redo);
+        edit(&mut state, State::redo);
+        assert!(state.view_settings() != original);
+        discard(&mut state);
+        assert!(state.view_settings() == original);
+
+        // Clearing the items takes the gradient along.
+        let mut state = start();
+        edit(&mut state, |state| state.items.clear());
+        assert!(state.gradient_styles.is_empty());
+        discard(&mut state);
+        assert!(state.view_settings() == original);
+
+        // What was saved stays, also when it is undone after the save, and
+        // so does a color picked since.
+        let mut state = start();
+        rename_tag(&mut state, "Rust", "Rs");
+        let _ = state.save_to_disk();
+        rename_tag(&mut state, "Go", "Golang");
+        state.finish_save(Ok(2));
+        edit(&mut state, State::undo);
+        edit(&mut state, State::undo);
+        assert_eq!(state.custom_colors.get("Rust"), Some(&RED));
+        state.custom_colors.insert("Go".to_owned(), BLUE);
+        discard(&mut state);
+        let colors = [("Rs".to_owned(), RED), ("Go".to_owned(), BLUE)];
+        assert_eq!(state.custom_colors, HashMap::from(colors));
+    }
+
+    #[test]
+    fn focusing_works_at_very_large_coordinates() {
+        for at in [1e6, 1e8, 1.7e9] {
+            for (y, z) in [(at, at), (5.0, at), (0.0, 0.0)] {
+                let items = [Item::new("a", "a", "T", Position::new(at, y, z))];
+                let items = items.into_iter().collect();
+                let mut state = State::new(&items, RenderConfig::default(), "t", (800.0, 600.0));
+                state.selected_id = Some(ItemId::from("a"));
+                state.focus_on_selected();
+                let end = state.camera_transition.take().unwrap();
+                state.camera.set_target(end.end_target);
+                state.camera.set_position(end.end_position);
+                let center = state
+                    .camera
+                    .project_to_screen(end.end_target, (800.0, 600.0));
+                let (x, y) = center.unwrap();
+                assert!(
+                    (x - 400.0).abs() < 20.0 && (y - 300.0).abs() < 20.0,
+                    "{at}: {x} {y}"
+                );
+            }
+        }
     }
 
     #[test]

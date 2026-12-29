@@ -595,6 +595,7 @@ impl App {
         let Some(id) = id else {
             return Task::none();
         };
+        self.state.discard_view_changes();
         self.state.save_view_settings();
         *self
             .exit_slot
@@ -1698,6 +1699,43 @@ mod tests {
         let mut app = app_with_selected_item();
         let _ = app.update(Message::CloseRequested(window::Id::unique()));
         assert!(app.exit_slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn discarding_a_rename_keeps_the_colors_of_the_old_name() {
+        let dir = std::env::temp_dir().join(format!("dcv_view_discard_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let position = crate::model::Position::new(1.0, 2.0, 3.0);
+        let item = crate::model::Item::new("a", "a", "Rust", position);
+        let items: ItemMap = [item].into_iter().collect();
+        let open = || {
+            let config = RenderConfig {
+                save_path: Some(dir.join("items.json")),
+                view_settings_path: Some(dir.join("view.json")),
+                ..RenderConfig::default()
+            };
+            let slot = Arc::new(Mutex::new(None));
+            App::new(&items, config, "test", Size::new(800.0, 600.0), slot)
+        };
+        let mut app = open();
+        let color = UiMessage::ColorEdited(ColorTarget::Tag("Rust".to_owned()), [0.1, 0.2, 0.3]);
+        type_into(&mut app, [color]);
+        app.state
+            .tag_name_drafts
+            .insert("Rust".to_owned(), "Rs".to_owned());
+        let baseline = app.state.begin_change();
+        app.state.rename_tag("Rust");
+        app.state.finish_change(baseline, None);
+        app.state.track_view_settings();
+        let _ = app.update(Message::SaveViewSettings);
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        type_into(&mut app, [UiMessage::PromptDiscard]);
+        assert!(app.exit_slot.lock().unwrap().is_some());
+
+        let colors = open().state.custom_colors.clone();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(colors.get("Rust"), Some(&[0.1, 0.2, 0.3]));
+        assert!(!colors.contains_key("Rs"));
     }
 
     #[test]

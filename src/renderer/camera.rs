@@ -60,6 +60,17 @@ pub(crate) struct LookAt {
 impl LookAt {
     const MIN_DISTANCE: f32 = 1e-3;
 
+    /// The shortest distance to look at `point` from. Far from the origin,
+    /// neighbouring coordinates are further apart than [`MIN_DISTANCE`]
+    /// (8 units at 1e8), so this keeps 32 steps or more: enough for the
+    /// viewing direction to survive the rounding.
+    ///
+    /// [`MIN_DISTANCE`]: Self::MIN_DISTANCE
+    pub fn min_distance_at(point: Vec3) -> f32 {
+        const STEPS: f32 = 1.0 / (1 << 18) as f32;
+        Self::MIN_DISTANCE.max(point.abs().max_element() * STEPS)
+    }
+
     /// Builds a look-at pair, nudging `position` away from `target`
     /// if they coincide.
     pub fn new(position: Vec3, target: Vec3) -> Self {
@@ -71,7 +82,8 @@ impl LookAt {
             } else {
                 Vec3::ZERO
             };
-            let nudged = safe_target + Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0);
+            let distance = Self::min_distance_at(safe_target) * 2.0;
+            let nudged = safe_target + Vec3::new(0.0, 0.0, distance);
             return Self {
                 position: nudged,
                 target: safe_target,
@@ -95,6 +107,13 @@ impl LookAt {
             (self.position - self.target).length() >= Self::MIN_DISTANCE,
             "LookAt invariant violated: position and target have collapsed to the same point"
         );
+        // Looking exactly along `up` leaves no way to tell what is sideways.
+        let direction = (self.target - self.position).normalize_or_zero();
+        let up = if direction.cross(up).length() < 1e-6 {
+            up.any_orthogonal_vector()
+        } else {
+            up
+        };
         glam::camera::rh::view::look_at_mat4(self.position, self.target, up)
     }
 }
@@ -211,6 +230,7 @@ impl Camera {
 
         let radius = bbox.radius();
         let distance = (f64::from(radius) * 2.5).clamp(1.0, 1e15) as f32;
+        let distance = distance.max(Self::min_view_distance(target));
         let direction = Vec3::new(1.0, 1.0, 1.0).normalize();
 
         // The far plane follows the scene (see `Camera::far_plane`). The near
@@ -296,6 +316,12 @@ impl Camera {
         self.aspect
     }
 
+    /// The shortest distance the camera can look at `target` from: next to
+    /// nothing, unless its coordinates are very large.
+    pub(crate) fn min_view_distance(target: Vec3) -> f32 {
+        LookAt::min_distance_at(target)
+    }
+
     /// The current eye position.
     pub fn position(&self) -> Vec3 {
         self.look_at.position()
@@ -374,7 +400,8 @@ impl Camera {
         let new_radius = if factor > 1.0 {
             (radius * factor).min(self.max_orbit_radius().max(radius))
         } else {
-            (radius * factor).max(Self::MIN_ORBIT_RADIUS.min(radius))
+            let min_radius = Self::MIN_ORBIT_RADIUS.max(Self::min_view_distance(target));
+            (radius * factor).max(min_radius.min(radius))
         };
         let direction = offset.normalize();
 
@@ -412,7 +439,8 @@ impl Camera {
             Self::MAX_PITCH_DEG.to_radians(),
         );
 
-        self.set_target(eye - spherical_unit(yaw, pitch));
+        let distance = Self::min_view_distance(eye).max(1.0);
+        self.set_target(eye - spherical_unit(yaw, pitch) * distance);
     }
 
     /// Moves the eye along its current facing — free-fly "WASD". The
@@ -432,7 +460,8 @@ impl Camera {
 
         let new_eye = eye + forward_dir * forward + right_dir * right + self.up * up;
 
-        self.look_at = LookAt::new(new_eye, new_eye + forward_dir);
+        let distance = Self::min_view_distance(new_eye).max(1.0);
+        self.look_at = LookAt::new(new_eye, new_eye + forward_dir * distance);
         self.update();
     }
 
@@ -512,6 +541,48 @@ mod tests {
         let point = Vec3::new(1.0, 2.0, 3.0);
         let look_at = LookAt::new(point, point);
         assert_ne!(look_at.position(), look_at.target());
+    }
+
+    #[test]
+    fn the_view_stays_valid_at_very_large_coordinates() {
+        let is_valid = |camera: &Camera| {
+            camera.position() != camera.target()
+                && camera
+                    .uniform()
+                    .view_proj
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite())
+        };
+        for at in [1e6, 1e8, 1.7e9, 1e15] {
+            for (x, y, z) in [(at, at, at), (at, 5.0, at), (0.0, at, 0.0)] {
+                let point = Position::new(x, y, z);
+                let bbox = BoundingBox {
+                    min: point,
+                    max: point,
+                };
+                let mut camera = Camera::framing(AspectRatio::new(1.0, 1.0), bbox);
+                assert!(is_valid(&camera), "framing {point:?}");
+                for _ in 0..50 {
+                    camera.zoom(0.5);
+                }
+                assert!(is_valid(&camera), "zooming {point:?}");
+                camera.orbit(30.0, 10.0);
+                assert!(is_valid(&camera), "orbiting {point:?}");
+                camera.look(30.0, 10.0);
+                assert!(is_valid(&camera), "looking {point:?}");
+                camera.fly(1.0, 0.0, 0.0);
+                assert!(is_valid(&camera), "flying {point:?}");
+                camera.set_position(camera.target());
+                assert!(is_valid(&camera), "coinciding {point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn looking_straight_down_gives_a_valid_view() {
+        let look_at = LookAt::new(Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO);
+        assert!(look_at.view_matrix(Vec3::Y).is_finite());
     }
 
     #[test]

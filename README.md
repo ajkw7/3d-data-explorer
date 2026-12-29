@@ -43,7 +43,7 @@ The viewer also builds for `wasm32-unknown-unknown` with the bundled `data/items
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --target wasm32-unknown-unknown --no-default-features --features web --bin dcv-web --release
-# Or serve directly with Trunk (uses index.html and Trunk.toml):
+# Or serve directly with Trunk (`mise install` gets it; uses index.html and Trunk.toml):
 trunk serve
 ```
 

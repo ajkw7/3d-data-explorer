@@ -1,0 +1,3 @@
+[tools]
+# Full name on purpose: mise's short name "trunk" is trunk.io, a different tool.
+"github:trunk-rs/trunk" = "0.22.3"
